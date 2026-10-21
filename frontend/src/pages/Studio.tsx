@@ -122,9 +122,9 @@ export default function Studio() {
   return (
     <div className="space-y-8">
       <PageHeader
-        eyebrow={`Create for ${ctx.label}`}
-        title="Studio"
-        lede="Every brief, article draft and caption in one place. Research travels with the draft; you decide where it goes next."
+        eyebrow={`Create · ${ctx.label}`}
+        title="Create"
+        lede="Start a draft or continue one. Research can travel with it later. Nothing here posts."
         actions={<Button variant="outline" asChild><Link to="/ai-writer"><Sparkles />Caption assistant</Link></Button>}
       />
 
@@ -270,7 +270,7 @@ function EmptyStudio({ onNew }: { onNew: () => void }) {
   return (
     <div className="grid gap-px overflow-hidden rounded-2xl border border-border bg-border md:grid-cols-3">
       <div className="bg-card p-5"><PenLine className="h-4 w-4 text-patina" /><p className="mt-3 font-medium">Write from scratch</p><p className="mt-1 text-sm text-muted-foreground">No research or AI required.</p><Button size="sm" className="mt-4" onClick={onNew}>New draft</Button></div>
-      <div className="bg-card p-5"><Search className="h-4 w-4 text-patina" /><p className="mt-3 font-medium">Start from evidence</p><p className="mt-1 text-sm text-muted-foreground">Create a brief from a Radar topic; the evidence stays attached.</p><Button size="sm" variant="outline" className="mt-4" asChild><Link to="/trends">Open Radar</Link></Button></div>
+      <div className="bg-card p-5"><Search className="h-4 w-4 text-patina" /><p className="mt-3 font-medium">Start from an opportunity</p><p className="mt-1 text-sm text-muted-foreground">Open Search, Topics or Competitors, then turn a finding into a draft. Evidence stays attached when the source provides it.</p><Button size="sm" variant="outline" className="mt-4" asChild><Link to="/opportunities">Open Opportunities</Link></Button></div>
       <div className="bg-card p-5"><SendHorizontal className="h-4 w-4 text-patina" /><p className="mt-3 font-medium">Post something now</p><p className="mt-1 text-sm text-muted-foreground">Quick post goes straight to Compose.</p><Button size="sm" variant="outline" className="mt-4" asChild><Link to="/compose">Quick post</Link></Button></div>
     </div>
   )

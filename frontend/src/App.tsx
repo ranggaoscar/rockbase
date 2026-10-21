@@ -9,6 +9,7 @@ import ExperimentalUnavailable from '@/components/common/ExperimentalUnavailable
 // Work places
 import Login from '@/pages/Login'
 import Today from '@/pages/Today'
+import Opportunities from '@/pages/Opportunities'
 import TrendRadar from '@/pages/TrendRadar'
 import SeoIntelligence from '@/pages/SeoIntelligence'
 import Studio from '@/pages/Studio'
@@ -59,7 +60,8 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route element={<Layout />}>
         {/* Start */}
         <Route index element={guard(<Today />)} />
-        {/* Discover · Analyze */}
+        {/* Discover — one place; /seo and /trends remain the engines */}
+        <Route path="opportunities" element={guard(<Opportunities />)} />
         <Route path="trends" element={guard(<TrendRadar />)} />
         <Route path="seo" element={guard(<SeoIntelligence />)} />
         {/* Create */}

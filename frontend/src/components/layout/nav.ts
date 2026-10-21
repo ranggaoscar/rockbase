@@ -3,64 +3,59 @@ import {
   Activity, BookOpenText, ClipboardCheck, Compass, Gauge, Globe2, Heart, KeyRound, Leaf, ListChecks,
   MonitorSmartphone, Network, PenLine, Radar, SendHorizontal, Settings, Sparkles, Sunrise, Target, Users, Wrench,
 } from 'lucide-react'
+import { PLACE_MATCH, PRIMARY_DESTINATIONS, TOOLS_DESTINATION, placeId, type PlaceId } from '@/lib/productNav'
 
 /**
- * RockBase information architecture.
- *
- * Six work "places" follow how growth work is actually thought about
- * (discover → analyze → create → publish → measure), plus Setup for the
- * plumbing that supports them. Every legacy route keeps working; it is simply
- * filed under the place it belongs to, so deep links never break.
+ * Four jobs, then tools. Legacy routes keep working; they are filed under the
+ * job they belong to so deep links never break and the rail stays short.
  */
 export type Availability = 'all' | 'local'
 export interface NavLeaf { label: string; path: string; icon: LucideIcon; hint?: string; availability?: Availability; keywords?: string }
-export interface NavPlace extends NavLeaf { id: string; verb: string; children?: NavLeaf[]; match: string[] }
+export interface NavPlace extends NavLeaf { id: PlaceId; verb: string; children?: NavLeaf[]; match: string[] }
 
 export const isLocalMode = import.meta.env.VITE_ROCKBASE_MODE === 'local'
 
+const primary = Object.fromEntries(PRIMARY_DESTINATIONS.map((item) => [item.id, item])) as Record<typeof PRIMARY_DESTINATIONS[number]['id'], typeof PRIMARY_DESTINATIONS[number]>
+
 export const places: NavPlace[] = [
-  { id: 'today', label: 'Today', verb: 'Start', path: '/', icon: Sunrise, match: ['/'], hint: 'What is worth doing next' },
+  { id: 'home', label: primary.home.label, verb: 'Start', path: primary.home.path, icon: Sunrise, match: [...PLACE_MATCH.home], hint: primary.home.job },
   {
-    id: 'radar', label: 'Radar', verb: 'Discover', path: '/trends', icon: Radar, match: ['/trends'], availability: 'local',
-    hint: 'Topics with evidence for this brand', keywords: 'trend radar discover topics ideas',
-  },
-  {
-    id: 'search', label: 'Site & Search', verb: 'Analyze', path: '/seo', icon: Globe2, match: ['/seo'],
-    hint: 'Technical health and Google performance', keywords: 'seo crawl scan gsc search console keywords',
-    children: [{ label: 'Competitors', path: '/seo?tab=competitors', icon: Compass, hint: 'Public website evidence' }],
-  },
-  {
-    id: 'studio', label: 'Studio', verb: 'Create', path: '/studio', icon: PenLine, match: ['/studio', '/ai-writer'],
-    hint: 'Every draft, brief and caption', keywords: 'drafts content briefs articles captions writer',
+    id: 'opportunities', label: primary.opportunities.label, verb: 'Discover', path: primary.opportunities.path, icon: Compass,
+    match: [...PLACE_MATCH.opportunities], hint: primary.opportunities.job,
+    keywords: 'seo gsc radar trends competitors crawl search console site',
     children: [
-      { label: 'Library', path: '/studio', icon: BookOpenText },
-      { label: 'Caption assistant', path: '/ai-writer', icon: Sparkles, hint: 'Optional AI' },
+      { label: 'Search', path: '/seo', icon: Globe2, hint: 'Site health and Google', keywords: 'seo crawl scan gsc search console fixes pages' },
+      { label: 'Topics', path: '/trends', icon: Radar, availability: 'local', hint: 'On this computer', keywords: 'radar trends topics rss ideas' },
+      { label: 'Competitors', path: '/seo?tab=competitors', icon: Compass, hint: 'Public websites', keywords: 'competitors snapshots' },
     ],
   },
   {
-    id: 'publish', label: 'Publish', verb: 'Distribute', path: '/publish', icon: SendHorizontal,
-    match: ['/publish', '/compose', '/campaigns', '/queue', '/activity'],
-    hint: 'Posts, campaigns and the queue', keywords: 'compose post campaign queue activity social',
+    id: 'create', label: primary.create.label, verb: 'Write', path: primary.create.path, icon: PenLine,
+    match: [...PLACE_MATCH.create], hint: primary.create.job, keywords: 'studio drafts content briefs articles captions writer',
     children: [
-      { label: 'Overview', path: '/publish', icon: Compass },
-      { label: 'Quick post', path: '/compose', icon: SendHorizontal },
-      { label: 'Campaigns', path: '/campaigns', icon: Target },
+      { label: 'Drafts', path: '/studio', icon: BookOpenText },
+      { label: 'Caption assistant', path: '/ai-writer', icon: Sparkles, hint: 'Optional' },
+    ],
+  },
+  {
+    id: 'publish', label: primary.publish.label, verb: 'Distribute', path: primary.publish.path, icon: SendHorizontal,
+    match: [...PLACE_MATCH.publish], hint: primary.publish.job, keywords: 'compose post campaign queue activity social',
+    children: [
+      { label: 'Status', path: '/publish', icon: Compass },
+      { label: 'New post', path: '/compose', icon: SendHorizontal },
       { label: 'Queue', path: '/queue', icon: ListChecks },
       { label: 'Activity', path: '/activity', icon: Activity },
+      { label: 'Campaigns', path: '/campaigns', icon: Target, hint: 'Advanced' },
     ],
-  },
-  {
-    id: 'results', label: 'Results', verb: 'Measure', path: '/results', icon: Gauge, match: ['/results', '/analytics'],
-    hint: 'What is actually measured, with source and period', keywords: 'results analytics measure performance',
   },
 ]
 
-export const setupPlace: NavPlace = {
-  id: 'setup', label: 'Setup', verb: 'Connect', path: '/setup', icon: Wrench,
-  match: ['/setup', '/accounts', '/farm', '/proxies', '/warming', '/engagement', '/validation', '/settings'],
-  hint: 'Connections, accounts and operations',
+export const toolsPlace: NavPlace = {
+  id: 'tools', label: TOOLS_DESTINATION.label, verb: 'Connect', path: TOOLS_DESTINATION.path, icon: Wrench,
+  match: [...PLACE_MATCH.tools], hint: TOOLS_DESTINATION.job, keywords: 'setup results analytics accounts settings google',
   children: [
-    { label: 'Overview', path: '/setup', icon: Wrench },
+    { label: 'Results', path: '/results', icon: Gauge, keywords: 'analytics measure performance' },
+    { label: 'Connections', path: '/setup', icon: Wrench },
     { label: 'Google', path: '/setup/google', icon: KeyRound, availability: 'local', keywords: 'gsc search console connect oauth' },
     { label: 'Accounts', path: '/accounts', icon: Users },
     { label: 'Sessions', path: '/farm', icon: MonitorSmartphone, keywords: 'farm view session control recovery' },
@@ -72,14 +67,17 @@ export const setupPlace: NavPlace = {
   ],
 }
 
-export const allPlaces = [...places, setupPlace]
+/** @deprecated Use toolsPlace. Kept so older imports still resolve to the same place. */
+export const setupPlace = toolsPlace
+
+export const allPlaces = [...places, toolsPlace]
 
 export function placeFor(pathname: string): NavPlace | undefined {
-  if (pathname === '/') return places[0]
-  return allPlaces.find((place) => place.id !== 'today' && place.match.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)))
+  return allPlaces.find((place) => place.id === placeId(pathname))
 }
 
 export function leafActive(path: string, pathname: string) {
-  if (path === '/') return pathname === '/'
-  return pathname === path || pathname.startsWith(`${path}/`)
+  const [route] = path.split('?')
+  if (route === '/') return pathname === '/'
+  return pathname === route || pathname.startsWith(`${route}/`)
 }

@@ -43,7 +43,7 @@ export function useBrandRegistry(): RegistryState & { retry: () => void } {
     const sync = () => { if (alive && cached) setState({ status: 'ready', workspaces: group(cached) }) }
     listeners.add(sync)
     loadRegistry(attempt > 0).then(sync).catch(() => {
-      if (alive) setState({ status: 'error', message: 'Brand registry unavailable. Pages still work with their own selectors.' })
+      if (alive) setState({ status: 'error', message: 'The brand list could not be loaded. Retry, or start a draft anyway.' })
     })
     return () => { alive = false; listeners.delete(sync) }
   }, [attempt])
@@ -71,7 +71,7 @@ export function useWorkContext(): ResolvedContext & { registry: RegistryState & 
   const setContext = useAppStore((s) => s.setContext)
 
   const resolved = useMemo<ResolvedContext>(() => {
-    if (registry.status !== 'ready') return { ...context, label: 'Loading brand…' }
+    if (registry.status !== 'ready') return { ...context, label: registry.status === 'error' ? 'Brand list unavailable' : 'Loading brand…' }
     // Today links survive reload/new tabs, but only if the live authorized registry agrees.
     const params = new URLSearchParams(location.search)
     const linked = params.get('from') === 'today' ? registry.workspaces.find(w => w.id === params.get('workspace_id')) : undefined

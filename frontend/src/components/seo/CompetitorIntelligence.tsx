@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowRight, ExternalLink, Loader2, Plus, Radar, RotateCw } from 'lucide-react'
+import { ArrowRight, ExternalLink, Loader2, Plus, RotateCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Notice, SectionTitle, ago } from '@/components/growth/grammar'
+import RecoveryNotice from '@/components/growth/RecoveryNotice'
 import { useWorkContext } from '@/lib/brandRegistry'
 import { studioApi, errorMessage } from '@/lib/drafts'
 import { actionableCompetitorFinding, competitorApi, publicEvidenceUrl, type Competitor, type CompetitorFinding, type CompetitorReport, type CompetitorScan } from '@/lib/competitors'
@@ -89,8 +90,8 @@ export default function CompetitorIntelligence() {
   const current=report?.scan, scanBusy=current && ['queued','running'].includes(current.status)
   const findings=report?.findings || []
   return <div className="space-y-5">
-    <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="font-display text-2xl font-semibold">Competitor intelligence</h2><p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">Public website evidence for {ctx.label}. Observe changes, review your own coverage, then write an original brief. No private traffic, rankings or competitor GSC.</p></div><Button variant="outline" size="sm" disabled={!canWrite} onClick={()=>setShowRegister(v=>!v)}><Plus/>Register competitor</Button></div>
-    {error&&<Notice tone="error">{error}</Notice>}{note&&<Notice>{note}</Notice>}
+    <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="font-display text-2xl font-semibold">Competitors</h2><p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">Public pages for {ctx.label}. Compare what was observed, then write an original brief. No private traffic, rankings, or competitor Search Console.</p></div><Button variant="outline" size="sm" disabled={!canWrite} onClick={()=>setShowRegister(v=>!v)}><Plus/>Add competitor</Button></div>
+    {error&&<RecoveryNotice raw={error}/>}{note&&<Notice>{note}</Notice>}
     {showRegister&&<form onSubmit={register} className="panel grid gap-4 p-4 sm:grid-cols-2">
       <div className="space-y-1"><Label htmlFor="competitor-name">Competitor name</Label><Input id="competitor-name" required maxLength={160} value={name} onChange={e=>setName(e.target.value)}/></div>
       <div className="space-y-1"><Label htmlFor="competitor-url">Public website URL</Label><Input id="competitor-url" type="url" required maxLength={2048} placeholder="https://competitor.example/" value={url} onChange={e=>setUrl(e.target.value)}/></div>
@@ -120,7 +121,7 @@ export default function CompetitorIntelligence() {
           {Object.keys(f.changes||{}).length>0&&<dl className="space-y-3">{Object.entries(f.changes).map(([field,change])=><div key={field} className="rounded border border-border p-3 text-xs"><dt className="font-medium">{field.replace(/_/g,' ')}</dt>{field==='internal_links'?<dd><HistoricalLinkDiff before={change.before} after={change.after}/></dd>:<dd className="mt-2 grid gap-2 sm:grid-cols-2"><div className="min-w-0 break-words"><span className="block text-muted-foreground">Before</span><pre className="mt-1 whitespace-pre-wrap break-all font-sans">{JSON.stringify(change.before,null,2)}</pre></div><div className="min-w-0 break-words"><span className="block text-muted-foreground">After</span><pre className="mt-1 whitespace-pre-wrap break-all font-sans">{JSON.stringify(change.after,null,2)}</pre></div></dd>}</div>)}</dl>}
           <div className="space-y-1 border-l-2 border-patina/30 pl-3 text-xs"><p className="break-words text-muted-foreground [overflow-wrap:anywhere]">Observed {f.observed_at||'unknown'}{f.previous_observed_at?` · previous ${f.previous_observed_at}`:''}</p>{f.source_urls.map(u=>publicEvidenceUrl(u)?<a key={u} className="block break-all text-patina underline-offset-2 hover:underline" href={publicEvidenceUrl(u)} target="_blank" rel="noreferrer">{u} ↗</a>:null)}</div>
           <p className="text-sm"><span className="font-medium">Next: </span>{f.next_action}</p>
-          {actionable&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={!canWrite||!!busy||age!=='current'} onClick={()=>brief(f)}>{busy===f.id?<Loader2 className="animate-spin"/>:<ArrowRight/>}Prepare original Studio brief</Button>{isLocalMode&&<Button size="sm" variant="outline" asChild><Link to={destination({workspaceId:ctx.workspaceId,brandKey:selected.brand_key,brandName:selected.name},`/trends?competitor=${selected.id}&competitor_scan=${f.scan_id}&finding=${encodeURIComponent(f.id)}`)}><Radar/>Review in Radar</Link></Button>}</div>}
+          {actionable&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={!canWrite||!!busy||age!=='current'} onClick={()=>brief(f)}>{busy===f.id?<Loader2 className="animate-spin"/>:<ArrowRight/>}Prepare a draft</Button>{isLocalMode&&<Button size="sm" variant="outline" asChild><Link to={destination({workspaceId:ctx.workspaceId,brandKey:selected.brand_key,brandName:selected.name},`/trends?competitor=${selected.id}&competitor_scan=${f.scan_id}&finding=${encodeURIComponent(f.id)}`)}>Open in Topics</Link></Button>}</div>}
           {age!=='current'&&actionable&&<p className="text-xs text-ochre">Evidence must be re-verified before preparing a new brief. Scan only through an explicit action.</p>}
         </li>
       })}</ol>}
