@@ -9,6 +9,14 @@ import { parse } from 'csv-parse';
 import * as fs from 'fs';
 import { sessionHealthService } from '../services/SessionHealthService';
 import { accountPublicPayload, accountPublicSelect, normalizeAccountInput, normalizeImportedCookies } from '../utils/accountPayload';
+import {
+  importCookieBundle,
+  getOnboardingSummary,
+  listOnboarding,
+  parseOnboardingListQuery,
+  selectVerificationCandidates,
+} from '../services/AccountOnboardingService';
+import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -134,6 +142,120 @@ router.post('/session-sweep', automationGuard, async (req: AuthRequest, res: Res
   } catch (err: any) {
     console.error('Session sweep error:', err);
     res.status(500).json({ error: 'Failed to run session sweep', details: err.message });
+  }
+});
+
+// ── Onboarding: derived state summary + paged list ───────────────────────
+// Declared before /:id so "onboarding" is never treated as an account id.
+router.get('/onboarding', async (_req: AuthRequest, res: Response) => {
+  try {
+    res.json(await getOnboardingSummary());
+  } catch (err) {
+    console.error('Onboarding summary error:', err);
+    res.status(500).json({ error: 'Failed to read onboarding summary' });
+  }
+});
+
+router.get('/onboarding/accounts', async (req: AuthRequest, res: Response) => {
+  try {
+    const query = parseOnboardingListQuery(req.query as Record<string, unknown>);
+    const { accounts, total } = await listOnboarding(query);
+    res.json({
+      accounts,
+      page: {
+        limit: query.limit,
+        offset: query.offset,
+        total,
+        hasMore: query.offset + accounts.length < total,
+      },
+    });
+  } catch (err) {
+    const message = (err as Error).message;
+    if (/platform must|state must|limit must|offset must/.test(message)) {
+      res.status(400).json({ error: message });
+      return;
+    }
+    console.error('Onboarding list error:', err);
+    res.status(500).json({ error: 'Failed to list onboarding accounts' });
+  }
+});
+
+// ── Cookie bundle import ─────────────────────────────────────────────────
+// One request, many accounts, per-row outcome. Login stays manual; this only
+// transplants already-captured cookie jars (same operator, same or new machine).
+router.post(
+  '/import-cookies-bundle',
+  noStore,
+  requireSecretAdmin,
+  requireLocalSecretOrigin,
+  async (req: AuthRequest, res: Response) => {
+    const bundle = req.body?.bundle ?? req.body?.accounts;
+    const autoVerify = req.body?.autoVerify !== false;
+    try {
+      const report = await importCookieBundle(bundle, { autoVerify });
+      res.json(report);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (/bundle must|bundle is limited/.test(message)) {
+        res.status(400).json({ error: message });
+        return;
+      }
+      console.error('Cookie bundle import error:', err);
+      res.status(500).json({ error: 'Failed to import cookie bundle' });
+    }
+  },
+);
+
+// ── Verification batches (background, sequential) ────────────────────────
+router.post('/verify-batch', automationGuard, async (req: AuthRequest, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const selection = await selectVerificationCandidates({
+      accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : undefined,
+      platform: typeof body.platform === 'string' ? body.platform : undefined,
+      limit: body.limit === undefined ? undefined : Number(body.limit),
+    });
+    if (selection.accountIds.length === 0) {
+      res.status(400).json({
+        error: 'NO_ELIGIBLE_ACCOUNTS',
+        message: 'No accounts with a saved session are eligible for verification.',
+      });
+      return;
+    }
+    const label = typeof body.label === 'string' && body.label.trim()
+      ? body.label.trim()
+      : `manual:${new Date().toISOString()}`;
+    const batch = await createVerificationBatch(selection.accountIds, label);
+    if (!batch.queued) {
+      res.status(503).json({
+        error: 'QUEUE_UNAVAILABLE',
+        message: 'Redis queue is unavailable; verification was not queued.',
+      });
+      return;
+    }
+    res.status(202).json({ ...batch, skipped: selection.skipped });
+  } catch (err) {
+    const message = (err as Error).message;
+    if (/platform must/.test(message)) {
+      res.status(400).json({ error: message });
+      return;
+    }
+    console.error('Verification batch create error:', err);
+    res.status(500).json({ error: 'Failed to queue verification batch' });
+  }
+});
+
+router.get('/verify-batch/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const batch = await redisBatchStore.read(String(req.params.id));
+    if (!batch) {
+      res.status(404).json({ error: 'Verification batch not found' });
+      return;
+    }
+    res.json({ batch });
+  } catch (err) {
+    console.error('Verification batch read error:', err);
+    res.status(503).json({ error: 'QUEUE_UNAVAILABLE', message: 'Verification progress is unavailable while Redis is down.' });
   }
 });
 

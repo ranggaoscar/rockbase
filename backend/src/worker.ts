@@ -31,6 +31,7 @@ require('./queue/postingWorker');
 require('./queue/scheduledPostConsumer');
 require('./queue/analyticsWorker');
 require('./queue/engagementWorker');
+require('./queue/verificationWorker');
 
 const prisma = new PrismaClient();
 const connection = {

@@ -21,6 +21,13 @@ import {
 } from '../services/DurableIdempotencyService';
 import { canonicalRequestHash } from '../utils/canonicalRequestHash';
 import {
+  getOnboardingSummary,
+  listOnboarding,
+  parseOnboardingListQuery,
+  selectVerificationCandidates,
+} from '../services/AccountOnboardingService';
+import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
+import {
   HERMES_AGENT_MAX_ACCOUNTS_PER_SUBMIT,
   HERMES_AGENT_SUBMIT_SCOPE,
   HermesAgentValidationError,
@@ -185,6 +192,97 @@ router.get('/posts/:id', async (req: Request, res: Response) => {
   } catch (error) {
     console.error('[HermesAgent] post detail error:', error);
     res.status(500).json({ error: 'Failed to read post' });
+  }
+});
+
+// ── GET /internal/hermes/onboarding — where the fleet stands ─────────────
+router.get('/onboarding', async (_req: Request, res: Response) => {
+  try {
+    res.json(await getOnboardingSummary());
+  } catch (error) {
+    console.error('[HermesAgent] onboarding summary error:', error);
+    res.status(500).json({ error: 'Failed to read onboarding summary' });
+  }
+});
+
+router.get('/onboarding/accounts', async (req: Request, res: Response) => {
+  try {
+    const query = parseOnboardingListQuery(req.query as Record<string, unknown>);
+    const { accounts, total } = await listOnboarding(query);
+    res.json({
+      accounts,
+      page: {
+        limit: query.limit,
+        offset: query.offset,
+        total,
+        hasMore: query.offset + accounts.length < total,
+      },
+    });
+  } catch (error) {
+    const message = (error as Error).message;
+    if (/platform must|state must|limit must|offset must/.test(message)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message });
+      return;
+    }
+    console.error('[HermesAgent] onboarding list error:', error);
+    res.status(500).json({ error: 'Failed to list onboarding accounts' });
+  }
+});
+
+// ── POST /internal/hermes/sessions/verify-batch — queued verification ────
+// Declared before /sessions/:id/verify so "verify-batch" is not read as an id.
+router.post('/sessions/verify-batch', automationGuard, async (req: Request, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const selection = await selectVerificationCandidates({
+      accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : undefined,
+      platform: typeof body.platform === 'string' ? body.platform : undefined,
+      limit: body.limit === undefined ? undefined : Number(body.limit),
+    });
+    if (selection.accountIds.length === 0) {
+      res.status(400).json({
+        error: 'NO_ELIGIBLE_ACCOUNTS',
+        message: 'No accounts with a saved session are eligible for verification.',
+      });
+      return;
+    }
+    const label = typeof body.label === 'string' && body.label.trim()
+      ? body.label.trim()
+      : `agent:${new Date().toISOString()}`;
+    const batch = await createVerificationBatch(selection.accountIds, label);
+    if (!batch.queued) {
+      res.status(503).json({
+        error: 'QUEUE_UNAVAILABLE',
+        message: 'Redis queue is unavailable; verification was not queued.',
+      });
+      return;
+    }
+    res.status(202).json({ ...batch, skipped: selection.skipped });
+  } catch (error) {
+    const message = (error as Error).message;
+    if (/platform must/.test(message)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message });
+      return;
+    }
+    console.error('[HermesAgent] verification batch create error:', error);
+    res.status(500).json({ error: 'Failed to queue verification batch' });
+  }
+});
+
+router.get('/sessions/verify-batch/:id', async (req: Request, res: Response) => {
+  try {
+    const batch = await redisBatchStore.read(String(req.params.id));
+    if (!batch) {
+      res.status(404).json({ error: 'Verification batch not found' });
+      return;
+    }
+    res.json({ batch });
+  } catch (error) {
+    console.error('[HermesAgent] verification batch read error:', error);
+    res.status(503).json({
+      error: 'QUEUE_UNAVAILABLE',
+      message: 'Verification progress is unavailable while Redis is down.',
+    });
   }
 });
 

@@ -245,6 +245,7 @@ if (workerStartupPlan === 'disabled') {
   require('./queue/postingWorker');
   require('./queue/analyticsWorker');
   require('./queue/engagementWorker');
+  require('./queue/verificationWorker');
 } else {
   console.log('[Server] Workers will run in a separate process.');
 }

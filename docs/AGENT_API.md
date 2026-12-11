@@ -178,13 +178,103 @@ No saved session: `409 NO_SESSION`. Unknown account: `404`. Automation disabled:
 belong to the scheduled `SessionHealthScheduler`, because 200 accounts in one HTTP
 call is both slow and a bot-detection risk.
 
+## Onboarding at fleet scale
+
+Three surfaces, all additive to the endpoints above:
+
+| Surface | Purpose |
+|---|---|
+| `GET /internal/hermes/onboarding` | derived fleet state: `total`, `byPlatform`, `totals`, `needsAction` |
+| `GET /internal/hermes/onboarding/accounts?state=&platform=&search=&limit=&offset=` | paged list with `onboardingState` per account |
+| `POST /internal/hermes/sessions/verify-batch` + `GET /internal/hermes/sessions/verify-batch/:id` | queue a sequential verification sweep and poll its progress |
+| `POST /api/accounts/import-cookies-bundle` | dashboard/operator bulk cookie transplant (admin + local origin) |
+
+### Onboarding states (derived, never stored)
+
+| State | Meaning |
+|---|---|
+| `NO_SESSION` | account row exists but no cookie jar yet — login has not happened |
+| `UNVERIFIED` | cookies imported, session not verified |
+| `VERIFIED` | `sessionHealth=HEALTHY` |
+| `NEEDS_RELOGIN` / `CHECKPOINT` / `EXPIRED` | platform rejected the session; human action required |
+| `PAUSED` | account `status=idle` — excluded from verification and posting |
+
+`needsAction = NO_SESSION + NEEDS_RELOGIN + CHECKPOINT + EXPIRED`.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3010/internal/hermes/onboarding
+```
+
+```json
+{
+  "total": 63,
+  "byPlatform": {
+    "Instagram": { "NO_SESSION": 0, "UNVERIFIED": 0, "VERIFIED": 27, "NEEDS_RELOGIN": 0, "CHECKPOINT": 12, "EXPIRED": 0, "PAUSED": 1 },
+    "TikTok":    { "NO_SESSION": 0, "UNVERIFIED": 0, "VERIFIED": 0, "NEEDS_RELOGIN": 23, "CHECKPOINT": 0, "EXPIRED": 0, "PAUSED": 0 }
+  },
+  "totals": { "…": 0 },
+  "needsAction": 35
+}
+```
+
+### Cookie bundle import (operator route)
+
+Login stays human-controlled — the platform connectors never type or submit a
+password. This route only transplants cookie jars that a human already captured
+(exported with the existing `GET /api/accounts/:id/cookies` or a browser export),
+one row per account, with preflight validation:
+
+```bash
+curl -s -X POST http://127.0.0.1:3010/api/accounts/import-cookies-bundle \
+  -H "Content-Type: application/json" \
+  -d '{
+    "autoVerify": true,
+    "bundle": [
+      { "username": "brescia.bali", "platform": "Instagram", "brandTag": "Brescia Bali",
+        "cookies": [ { "name": "sessionid", "value": "…", "domain": ".instagram.com", "path": "/" } ] }
+    ]
+  }'
+```
+
+Per-entry outcomes: `created` / `updated` / `skipped` (+ `errors[]` with the exact
+reason). Required cookies are enforced before anything is stored:
+
+- Instagram: `sessionid`, `csrftoken`, `ds_user_id`, `mid`
+- TikTok: `sessionid`, `sessionid_ss`, `ttwid`
+
+Limits: `MAX_COOKIE_BUNDLE_ENTRIES` (default 200) per request. On success the route
+returns `verification: { batchId, total, queued }` and — when `autoVerify` is not
+`false` — a background verification batch is queued for exactly the imported
+accounts.
+
+### Verification batches
+
+200 accounts must never be checked inside one HTTP request or in parallel from one
+IP, so verification is queue work: BullMQ `verificationQueue`, concurrency 1,
+lockDuration 3 minutes, job id `<batchId>__<accountId>` (a replay cannot double-check
+an account).
+
+```bash
+curl -s -X POST http://127.0.0.1:3010/internal/hermes/sessions/verify-batch \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"platform": "Instagram", "limit": 50, "label": "post-import-sweep"}'
+# 202 { "batchId": "vb_…", "total": 50, "queued": true, "skipped": 0 }
+
+curl -s -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:3010/internal/hermes/sessions/verify-batch/vb_…
+# { "batch": { "total": 50, "done": 12, "healthy": 9, "needsRelogin": 3, …,
+#              "status": "running", "label": "post-import-sweep" } }
+```
+
+Progress lives in Redis for 7 days (`rockbase:verify-batch:<id>`); the durable
+record of each check remains `SocialAccount.sessionHealth*` + `ActivityLog`.
+`503 QUEUE_UNAVAILABLE` means Redis is down and **nothing was queued** — never
+reported as success.
+
 ## Not in this contract (yet)
 
-- session onboarding / login automation — login stays human-controlled; the API only
-  reports `hasSession`
-- account creation and cookie import — use the dashboard routes
-  (`POST /api/accounts`, `POST /api/accounts/:id/cookies`) from Local Mode or with an
-  admin JWT
+- session onboarding / login automation — login stays human-controlled; the API
+  reports `hasSession`, imports prepared cookie bundles, and queues verification
 - enforced active hours in the posting worker (reported as `false` today)
 - proxy assignment on account creation
 

@@ -16,7 +16,8 @@
     "migrate-safe": "ts-node src/scripts/backup-now.ts && npx prisma migrate dev",
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:hermes-agent": "ts-node --transpile-only src/scripts/hermes-agent-api-test.ts",
-    "test:hermes-shadow": "ts-node --transpile-only src/scripts/hermes-shadow-api-test.ts"
+    "test:hermes-shadow": "ts-node --transpile-only src/scripts/hermes-shadow-api-test.ts",
+    "test:account-onboarding": "ts-node --transpile-only src/scripts/account-onboarding-test.ts"
   },
   "keywords": [],
   "author": "",
