@@ -6,7 +6,11 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import { spinCaptions } from '../services/CaptionSpinnerService';
-import { sessionHealthService } from '../services/SessionHealthService';
+import {
+  filterPostableAccounts,
+  logSkippedUnhealthyAccounts,
+  parseBooleanFlag,
+} from '../services/PostabilityService';
 import { resolveAccountSelection } from '../services/AccountSelectionResolver';
 import { logActivity } from '../services/ActivityLogService';
 import {
@@ -84,85 +88,6 @@ function minutesFromMs(ms: number) {
   return Math.round((ms / 60 / 1000) * 100) / 100;
 }
 
-function parseBoolean(value: unknown): boolean {
-  return value === true || value === 'true' || value === '1';
-}
-
-async function filterPostableAccounts(accountIds: string[], allowUnhealthy: boolean) {
-  const uniqueIds = [...new Set(accountIds.filter(Boolean))];
-  if (allowUnhealthy) {
-    return { postableAccountIds: uniqueIds, skippedAccounts: [] as any[] };
-  }
-
-  const accounts = await prisma.socialAccount.findMany({
-    where: { id: { in: uniqueIds } },
-    select: {
-      id: true,
-      username: true,
-      platform: true,
-      sessionHealth: true,
-      sessionHealthReason: true,
-      sessionHealthCheckedAt: true,
-    },
-  });
-  const byId = new Map(accounts.map((account) => [account.id, account]));
-  const skippedAccounts: any[] = [];
-  const postableAccountIds: string[] = [];
-
-  for (const accountId of uniqueIds) {
-    const account = byId.get(accountId);
-
-    // Block unsupported platforms (only Instagram + TikTok are automated now)
-        if (account && account.platform !== 'Instagram' && account.platform !== 'TikTok' && account.platform !== 'Tiktok') {
-          skippedAccounts.push({
-            accountId,
-            username: account.username || accountId,
-            platform: account.platform,
-            health: 'N/A',
-            reason: `Platform "${account.platform}" posting automation is not yet implemented`,
-            checkedAt: null,
-          });
-          continue;
-        }
-
-    const health = account?.sessionHealth || 'UNKNOWN';
-    if (account && sessionHealthService.isPostableHealth(health)) {
-      postableAccountIds.push(accountId);
-    } else {
-      skippedAccounts.push({
-        accountId,
-        username: account?.username || accountId,
-        health,
-        reason: account?.sessionHealthReason || 'Session has not been checked or is not healthy',
-        checkedAt: account?.sessionHealthCheckedAt,
-      });
-    }
-  }
-
-  return { postableAccountIds, skippedAccounts };
-}
-
-function logSkippedUnhealthyAccounts(workspaceId: string, skippedAccounts: any[], source: string) {
-  for (const account of skippedAccounts) {
-    logActivity({
-      workspaceId,
-      type: 'posting',
-      entityType: 'account',
-      entityId: account.accountId,
-      accountId: account.accountId,
-      action: 'skipped_unhealthy_account',
-      status: 'skipped',
-      message: `Skipped @${account.username} because session is ${account.health}`,
-      metadata: {
-        source,
-        health: account.health,
-        reason: account.reason,
-        checkedAt: account.checkedAt,
-      },
-    });
-  }
-}
-
 const upload = multer({
   storage,
   limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB
@@ -194,7 +119,7 @@ router.post('/bulk', automationGuard, upload.single('media'), async (req: Reques
     const parsedHashtags: string[]   = JSON.parse(baseHashtags || '[]');
     const { postableAccountIds: parsedAccountIds, skippedAccounts } = await filterPostableAccounts(
       parsedAccountIdsRaw,
-      parseBoolean(allowUnhealthy),
+      parseBooleanFlag(allowUnhealthy),
     );
 
     if (!baseCaption?.trim())       { res.status(400).json({ error: 'baseCaption is required' }); return; }
@@ -215,7 +140,7 @@ router.post('/bulk', automationGuard, upload.single('media'), async (req: Reques
         accountIds: parsedAccountIdsRaw,
         scheduleAt: scheduleAt ?? null,
         spinCaptions: shouldSpin,
-        allowUnhealthy: parseBoolean(allowUnhealthy),
+        allowUnhealthy: parseBooleanFlag(allowUnhealthy),
         campaignId,
         media: {
           sha256: crypto.createHash('sha256').update(fs.readFileSync(req.file.path)).digest('hex'),
@@ -536,7 +461,7 @@ router.post('/bulk-multi', automationGuard, upload.array('media', 20), async (re
     const targetAccountIds = mode === 'assign'
       ? parsedAssignments.map((as: any) => as.accountId).filter(Boolean)
       : parsedAccountIds;
-    const healthFilter = await filterPostableAccounts(targetAccountIds, parseBoolean(allowUnhealthy));
+    const healthFilter = await filterPostableAccounts(targetAccountIds, parseBooleanFlag(allowUnhealthy));
     skippedAccounts = healthFilter.skippedAccounts;
     logSkippedUnhealthyAccounts(workspaceId, skippedAccounts, 'bulk-multi');
 
