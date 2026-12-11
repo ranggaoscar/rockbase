@@ -6,6 +6,7 @@ import { PageHeader, SectionTitle, SourcePill, type SourceStatus } from '@/compo
 import { isLocalMode } from '@/components/layout/nav'
 import { gscApi } from '@/components/seo/gscApi'
 import { activityApi } from '@/lib/api'
+import { Button } from '@/components/ui/button'
 
 /** Setup — the plumbing. Supports the work; never a prerequisite for SEO or content. */
 export default function SetupHub() {
@@ -20,7 +21,7 @@ export default function SetupHub() {
   const connections = [
     { to: '/setup/google', icon: KeyRound, title: 'Google Search Console', body: 'Read-only search performance for your sites.', status: <SourcePill status={gsc.s} name="" detail={gsc.d} />, locked: !isLocalMode },
     { to: '/accounts', icon: Users, title: 'Social accounts', body: 'Accounts you own, used for posting.', status: <SourcePill status={social.s} name="" detail={social.d} /> },
-    { to: '/seo?add=1', icon: Globe2, title: 'Websites', body: 'Sites RockBase can crawl. Added in Site & Search.', status: null },
+    { to: '/seo?add=1', icon: Globe2, title: 'Websites', body: 'Add a site in Search. A scan starts only when you ask.', status: null },
     { to: '/ai-writer', icon: Sparkles, title: 'AI provider (optional)', body: 'Used only when you ask for AI help. Requests may cost money.', status: null },
   ]
   const operations = [
@@ -34,7 +35,7 @@ export default function SetupHub() {
 
   return (
     <div className="space-y-10">
-      <PageHeader eyebrow="Connect" title="Setup" lede="Connections and operations that support the work. None of them is required to analyse a site or write content." />
+      <PageHeader eyebrow="Tools" title="Connections" lede="Optional. None of these is required to write a draft or open Opportunities." actions={<Button variant="outline" asChild><Link to="/results">Results</Link></Button>} />
       <section className="space-y-3">
         <SectionTitle>Connections</SectionTitle>
         <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-2">

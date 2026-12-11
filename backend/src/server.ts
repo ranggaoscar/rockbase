@@ -10,7 +10,7 @@ import { Queue } from 'bullmq';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import * as path from 'path';
 import { AUTOMATION_DISABLED_MESSAGE, isAutomationEnabled } from './middleware/automation';
-import { getWorkerMode, getWorkerStartupPlan } from './utils/workerMode';
+import { getWorkerMode, getWorkerStartupPlan, type WorkerMode } from './utils/workerMode';
 import { authenticateToken } from './middleware/auth';
 import { noStore } from './middleware/secretAccess';
 import { assertServerModeDefaultCredentialGuard } from './utils/serverDefaultCredentialGuard';
@@ -107,6 +107,7 @@ import accountGroupRoutes from './routes/accountGroupRoutes';
 import activityRoutes from './routes/activityRoutes';
 import rockSocialRoutes from './routes/rockSocialRoutes';
 import hermesShadowCampaignRoutes from './routes/hermesShadowCampaignRoutes';
+import hermesAgentRoutes from './routes/hermesAgentRoutes';
 app.get('/livez', (_req, res) => {
   res.status(200).json({ status: 'live' });
 });
@@ -140,6 +141,7 @@ import systemRoutes from './routes/systemRoutes';
 app.use('/api/auth', authRoutes);
 app.use('/uploads', authenticateToken, express.static(path.join(process.cwd(), 'uploads')));
 app.use('/internal/hermes', hermesShadowCampaignRoutes);
+app.use('/internal/hermes', hermesAgentRoutes);
 app.use('/api', noStore, authenticateToken);
 app.use('/api/gsc', gscRoutes);
 app.use('/api/seo', seoRoutes);
@@ -225,7 +227,15 @@ app.get('/api/health', async (req, res) => {
 });
 
 // Initialize Workers
-const workerMode = getWorkerMode();
+// A missing/invalid RUN_WORKERS_SEPARATELY must not brick the API: in-process is
+// the documented default architecture. The separate worker entry point
+// (src/worker.ts) still refuses to start unless RUN_WORKERS_SEPARATELY=true.
+let workerMode: WorkerMode = 'internal';
+try {
+  workerMode = getWorkerMode();
+} catch (error) {
+  console.warn(`[Server] ${(error as Error).message} Defaulting to in-process workers; set RUN_WORKERS_SEPARATELY=false or true in backend/.env.`);
+}
 const workerStartupPlan = getWorkerStartupPlan(isAutomationEnabled(), workerMode);
 console.log(`[Server] Worker mode: ${workerMode}`);
 if (workerStartupPlan === 'disabled') {
@@ -235,6 +245,7 @@ if (workerStartupPlan === 'disabled') {
   require('./queue/postingWorker');
   require('./queue/analyticsWorker');
   require('./queue/engagementWorker');
+  require('./queue/verificationWorker');
 } else {
   console.log('[Server] Workers will run in a separate process.');
 }

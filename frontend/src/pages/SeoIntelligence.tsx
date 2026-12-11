@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { AlertTriangle, ArrowDownToLine, ArrowUpRight, ChevronRight, ExternalLink, Globe2, Loader2, Play, Plus, RefreshCw, Search, Settings2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -14,6 +14,8 @@ import GscIntelligence from '@/components/seo/GscIntelligence'
 import SeoGraph from '@/components/seo/SeoGraph'
 import SeoActions from '@/components/seo/SeoActions'
 import { EffectTag, GradeTag, Notice, PageHeader, SectionTitle, Void, ago } from '@/components/growth/grammar'
+import RecoveryNotice from '@/components/growth/RecoveryNotice'
+import { explainFailure } from '@/lib/plainErrors'
 import { pickSite, useWorkContext } from '@/lib/brandRegistry'
 import CompetitorIntelligence from '@/components/seo/CompetitorIntelligence'
 import { useAppStore } from '@/store/useAppStore'
@@ -28,9 +30,8 @@ type Tab = 'fixes' | 'search' | 'urls' | 'issues' | 'links' | 'history'
 const tabs: Array<[Tab, string]> = [['fixes', 'Fixes'], ['search', 'Search performance'], ['urls', 'Pages'], ['issues', 'All issues'], ['links', 'Links'], ['history', 'Crawl history']]
 
 export default function SeoIntelligence() {
-  const [params, setParams] = useSearchParams()
-  const competitors = params.get('tab') === 'competitors'
-  return <div className="space-y-6"><nav aria-label="SEO intelligence scope" className="flex flex-wrap gap-2">{[['fixes','Our websites'],['competitors','Competitors']].map(([key,label]) => <Button key={key} variant={(competitors ? key === 'competitors' : key === 'fixes') ? 'default' : 'outline'} size="sm" onClick={() => { const next = new URLSearchParams(params); next.set('tab',key); setParams(next) }}>{label}</Button>)}</nav>{competitors ? <CompetitorIntelligence /> : <OwnedSeoIntelligence />}</div>
+  const [params] = useSearchParams()
+  return params.get('tab') === 'competitors' ? <CompetitorIntelligence /> : <OwnedSeoIntelligence />
 }
 
 function OwnedSeoIntelligence() {
@@ -94,7 +95,7 @@ function OwnedSeoIntelligence() {
     setSeoWorkspace(workspaceId)
     setLoading(true); setLoadError('')
     setScanId(''); setScan(null); setPages([]); setIssues([]); setGraph(null); setIssueGroups(null); setSelectedPage(null); setSelectedIssue(null)
-    loadWebsites().catch(() => { if (!cancelled) { setLoadError('SEO worker unavailable. Check the backend and run modules/seo/SETUP_SEO.bat if this is the first installation.'); toast.error('SEO workspace could not be loaded') } })
+    loadWebsites().catch(() => { if (!cancelled) { setLoadError('SEO worker unavailable'); toast.error(explainFailure('SEO worker unavailable').title) } })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [workspaceId, ctx.registry.status, loadWebsites])
@@ -209,12 +210,12 @@ function OwnedSeoIntelligence() {
 
   return (
     <div className="space-y-8">
-      {loadError && <Notice tone="error" action={<Button size="sm" variant="outline" onClick={() => window.location.reload()}>Retry</Button>}>{loadError}</Notice>}
+      {loadError && <RecoveryNotice raw={loadError} />}
 
       <PageHeader
-        eyebrow="Analyze · Site & Search"
-        title={selectedWebsite ? selectedWebsite.name : 'Site & Search'}
-        lede={selectedWebsite ? undefined : 'Technical health from RockBase\'s own crawl, and search performance from Google — for the website in scope.'}
+        eyebrow="Opportunities · Search"
+        title={selectedWebsite ? selectedWebsite.name : 'Search'}
+        lede={selectedWebsite ? undefined : 'Site fixes from a crawl you start, and Google performance if a report is already cached. Neither is required before you write.'}
         meta={selectedWebsite && <>
           <a href={selectedWebsite.base_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">{host}<ExternalLink className="h-3 w-3" /></a>
           <span className="text-xs text-muted-foreground">Brand: <span className="text-foreground">{brandLabel(selectedWebsite)}</span></span>
@@ -227,7 +228,7 @@ function OwnedSeoIntelligence() {
 
       {!loading && !loadError && websites.length === 0 ? (
         <div className="panel grid gap-6 p-6 md:grid-cols-[1fr_auto] md:items-center">
-          <div><Globe2 className="h-5 w-5 text-patina" /><p className="font-display mt-3 text-xl font-semibold">Add a website to see what's worth fixing</p><p className="mt-1 max-w-xl text-sm text-muted-foreground">RockBase crawls up to 100 pages, groups problems into fix steps and compares each crawl with the last. No sample audit data is ever shown.</p></div>
+          <div><Globe2 className="h-5 w-5 text-patina" /><p className="font-display mt-3 text-xl font-semibold">Add a website when you want a scan</p><p className="mt-1 max-w-xl text-sm text-muted-foreground">A scan is optional. You can write a draft now. When you add a site, RockBase crawls only after you start a scan — no sample data is shown.</p><Button size="sm" variant="outline" className="mt-4" asChild><Link to="/studio?new=1">Write a draft instead</Link></Button></div>
           <Button onClick={() => setShowAdd(true)}><Plus />Add website</Button>
         </div>
       ) : !loading && !selectedWebsite && websites.length > 0 ? (
@@ -257,7 +258,7 @@ function OwnedSeoIntelligence() {
           {scan?.error && <Notice tone="error"><span className="inline-flex items-center gap-2"><AlertTriangle className="h-4 w-4" />{scan.error}</span></Notice>}
           {!!scan?.summary?.warnings?.length && <Notice tone="warn"><p className="font-medium">Coverage notes</p><ul className="mt-1 list-inside list-disc text-xs">{scan.summary.warnings.map((warning, i) => <li key={`${i}-${warning}`}>{warning}</li>)}</ul></Notice>}
 
-          <nav aria-label="Site & Search sections" className="scrollbar-none -mx-4 flex gap-1 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
+          <nav aria-label="Search sections" className="scrollbar-none -mx-4 flex gap-1 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
             {tabs.map(([key, label]) => (
               <button key={key} onClick={() => setTab(key)} aria-current={tab === key ? 'page' : undefined} className={cn('shrink-0 border-b-2 px-3 py-2.5 text-sm transition-colors', tab === key ? 'border-patina text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')}>
                 {label}{key === 'fixes' && issueGroups ? <span className="font-data ml-1.5 text-[11px] opacity-60">{issueGroups.groups.length}</span> : key === 'urls' ? <span className="font-data ml-1.5 text-[11px] opacity-60">{pages.length}</span> : key === 'issues' ? <span className="font-data ml-1.5 text-[11px] opacity-60">{issues.length}</span> : null}
@@ -332,7 +333,7 @@ function OwnedSeoIntelligence() {
         </>
       )}
 
-      {showAdd && <div className="fixed inset-0 z-[70] flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeAdd() }}><section role="dialog" aria-modal="true" aria-labelledby="add-site-title" className="w-full max-w-lg animate-sheet-up rounded-t-2xl border border-border bg-popover p-5 shadow-2xl sm:rounded-xl"><div className="flex items-start justify-between"><div><h2 id="add-site-title" className="font-display text-lg font-semibold">Add website</h2><p className="mt-1 text-sm text-muted-foreground">The backend resolves workspace identity from the optional brand.</p></div><Button size="icon" variant="ghost" aria-label="Close add website" onClick={closeAdd}><X /></Button></div><form className="mt-5 space-y-4" onSubmit={addWebsite}><div className="space-y-2"><Label htmlFor="site-name">Website name</Label><Input id="site-name" required value={siteName} onChange={(e) => setSiteName(e.target.value)} placeholder="Company website" /></div><div className="space-y-2"><Label htmlFor="site-url">Website URL</Label><Input id="site-url" type="url" required value={siteUrl} onChange={(e) => setSiteUrl(e.target.value)} placeholder="https://example.com" /></div><div className="space-y-2"><Label htmlFor="site-brand">Brand</Label><Select value={brandKey} onValueChange={setBrandKey}><SelectTrigger id="site-brand"><SelectValue placeholder="Optional brand" /></SelectTrigger><SelectContent><SelectItem value="none">No brand — backend resolves workspace</SelectItem>{workspaceBrands.map((brand) => <SelectItem key={`${brand.workspace_id}-${brand.key}`} value={brand.key}>{brand.name} · {brand.source}</SelectItem>)}</SelectContent></Select><p className="text-xs text-muted-foreground">Brand identity comes from your RockBase workspace; no account IDs are hardcoded.</p></div><div className="flex justify-end gap-2 pt-1"><Button type="button" variant="outline" onClick={closeAdd}>Cancel</Button><Button type="submit" disabled={busy || !siteName.trim() || !siteUrl.trim()}>{busy ? 'Adding…' : 'Add website'}</Button></div></form></section></div>}
+      {showAdd && <div className="fixed inset-0 z-[70] flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeAdd() }}><section role="dialog" aria-modal="true" aria-labelledby="add-site-title" className="w-full max-w-lg animate-sheet-up rounded-t-2xl border border-border bg-popover p-5 shadow-2xl sm:rounded-xl"><div className="flex items-start justify-between"><div><h2 id="add-site-title" className="font-display text-lg font-semibold">Add website</h2><p className="mt-1 text-sm text-muted-foreground">Optional brand keeps this site’s results from mixing with another brand. Adding a site does not start a scan.</p></div><Button size="icon" variant="ghost" aria-label="Close add website" onClick={closeAdd}><X /></Button></div><form className="mt-5 space-y-4" onSubmit={addWebsite}><div className="space-y-2"><Label htmlFor="site-name">Website name</Label><Input id="site-name" required value={siteName} onChange={(e) => setSiteName(e.target.value)} placeholder="Company website" /></div><div className="space-y-2"><Label htmlFor="site-url">Website URL</Label><Input id="site-url" type="url" required value={siteUrl} onChange={(e) => setSiteUrl(e.target.value)} placeholder="https://example.com" /></div><div className="space-y-2"><Label htmlFor="site-brand">Brand</Label><Select value={brandKey} onValueChange={setBrandKey}><SelectTrigger id="site-brand"><SelectValue placeholder="Optional brand" /></SelectTrigger><SelectContent><SelectItem value="none">No brand</SelectItem>{workspaceBrands.map((brand) => <SelectItem key={`${brand.workspace_id}-${brand.key}`} value={brand.key}>{brand.name} · {brand.source}</SelectItem>)}</SelectContent></Select><p className="text-xs text-muted-foreground">Brand identity comes from your RockBase workspace; no account IDs are hardcoded.</p></div><div className="flex justify-end gap-2 pt-1"><Button type="button" variant="outline" onClick={closeAdd}>Cancel</Button><Button type="submit" disabled={busy || !siteName.trim() || !siteUrl.trim()}>{busy ? 'Adding…' : 'Add website'}</Button></div></form></section></div>}
       {selectedPage && <DetailPanel title="URL inspection" subtitle={selectedPage.url} onClose={() => setSelectedPage(null)}><dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">{[['Final URL', selectedPage.final_url], ['HTTP status', selectedPage.first_status_code != null || selectedPage.final_status_code != null ? `${selectedPage.first_status_code ?? 'Unknown'} → ${selectedPage.final_status_code ?? selectedPage.status_code ?? 'Unknown'}` : selectedPage.status_code], ['Depth', selectedPage.depth == null ? null : String(selectedPage.depth)], ['Inbound links', selectedPage.inlinks == null ? null : `${selectedPage.unique_inlinks ?? '—'} unique / ${selectedPage.inlinks} occurrences`], ['Outbound links', selectedPage.outlinks == null ? null : `${selectedPage.unique_outlinks ?? '—'} unique / ${selectedPage.outlinks} occurrences`], ['Title', selectedPage.title], ['Description', selectedPage.description], ['H1', selectedPage.h1?.join(' · ')], ['Canonical', selectedPage.canonical], ['Meta robots', selectedPage.meta_robots], ['X-Robots-Tag', selectedPage.x_robots_tag], ['Content type', selectedPage.content_type], ['Render mode', selectedPage.render_mode], ['Elapsed', selectedPage.elapsed_ms != null ? `${selectedPage.elapsed_ms} ms` : null], ['Indexability', selectedPage.indexable ? 'Potentially indexable' : 'Not indexable']].map(([label, value]) => <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-1 break-words text-sm">{value ?? '—'}</dd></div>)}</dl>{selectedPage.error && <p className="mt-4 rounded bg-oxide/10 p-3 text-sm text-oxide">{selectedPage.error}</p>}{!!selectedPage.internal_links?.length && <div className="mt-5"><h3 className="text-sm font-semibold">Internal links ({selectedPage.internal_links.length})</h3><ul className="mt-2 max-h-48 space-y-1 overflow-auto text-xs text-muted-foreground">{selectedPage.internal_links.map((url) => <li key={url} className="break-all">{url}</li>)}</ul></div>}{!!selectedPage.redirect_chain?.length && <div className="mt-5"><h3 className="text-sm font-semibold">Redirect chain</h3><ol className="mt-2 space-y-1 text-xs text-muted-foreground">{selectedPage.redirect_chain.map((hop, i) => <li key={`${hop.url}-${i}`}>{hop.status} · {hop.url} → {hop.location || '—'}</li>)}</ol></div>}</DetailPanel>}
       {selectedIssue && <DetailPanel title={selectedIssue.title} subtitle={`${selectedIssue.code} · ${selectedIssue.url}`} onClose={() => setSelectedIssue(null)}><Badge variant={priorityVariant(selectedIssue.priority)}>{selectedIssue.priority} priority</Badge><div className="mt-5"><h3 className="text-sm font-semibold">Recommended action</h3><p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{selectedIssue.recommendation}</p></div>{selectedIssue.details && Object.keys(selectedIssue.details).length > 0 && <div className="mt-5"><h3 className="text-sm font-semibold">Details</h3><pre className="font-data mt-2 max-h-64 overflow-auto rounded-lg bg-secondary/50 p-3 text-xs text-muted-foreground">{JSON.stringify(selectedIssue.details, null, 2)}</pre></div>}</DetailPanel>}
     </div>

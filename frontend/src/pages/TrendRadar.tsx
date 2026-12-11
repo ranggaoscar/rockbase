@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea'
 import Sheet from '@/components/growth/Sheet'
 import { EffectTag, GradeTag, Mark, Notice, PageHeader, SectionTitle, Void, ago, type Grade } from '@/components/growth/grammar'
 import { EvidenceList, GscSignal, dateLabel, safeSourceUrl } from '@/components/trends/Evidence'
+import RecoveryNotice from '@/components/growth/RecoveryNotice'
 import { defaultDiscoveryConfig, trendsApi, type BrandWatch, type DiscoveryConfig, type TrendBrand, type TrendCandidate, type TrendRadar as TrendRadarData, type TrendRecommendation, type TrendWorkspace } from '@/components/trends/api'
 import { isLocalMode } from '@/components/layout/nav'
 import { useAppStore } from '@/store/useAppStore'
@@ -34,7 +35,7 @@ const errorText = (error: unknown) => {
 
 export default function TrendRadar() {
   const [params] = useSearchParams()
-  if (params.has('competitor')) return <div className="space-y-5"><Link className="text-sm text-patina underline" to="/trends">← Public trends & search Radar</Link><CompetitorIntelligence /></div>
+  if (params.has('competitor')) return <CompetitorIntelligence />
   if (!isLocalMode) return <ModeUnavailable />
   return <RadarWorkspace />
 }
@@ -42,11 +43,11 @@ export default function TrendRadar() {
 function ModeUnavailable() {
   return (
     <div className="max-w-2xl space-y-6">
-      <PageHeader eyebrow="Discover" title="Radar runs on your machine" lede="Radar reads your private, cached Search Console history and a public trend feed. To keep that evidence local, it is only available in Local Mode. Nothing is hidden or broken — this server simply doesn't run it." />
+      <PageHeader eyebrow="Opportunities" title="Topics stay on this computer" lede="Topic signals read cached Search Console history and a public feed. They run in Local mode so that evidence stays here. Search and writing still work in Server mode." />
       <div className="panel space-y-3 p-5 text-sm">
-        <p className="flex items-center gap-2 font-medium"><Lock className="h-4 w-4 text-muted-foreground" />Available in Local Mode</p>
-        <p className="text-muted-foreground">Start RockBase with <code className="font-data rounded bg-secondary px-1">ROCKBASE_MODE=local</code> on the computer that owns the data. Site &amp; Search and Studio work here as usual.</p>
-        <div className="flex gap-2 pt-1"><Button variant="outline" size="sm" asChild><Link to="/seo">Open Site &amp; Search</Link></Button><Button variant="outline" size="sm" asChild><Link to="/studio">Open Studio</Link></Button></div>
+        <p className="flex items-center gap-2 font-medium"><Lock className="h-4 w-4 text-muted-foreground" />Not available on this server</p>
+        <p className="text-muted-foreground">Start RockBase in Local mode on the computer that owns the data. You can write a draft without topics.</p>
+        <div className="flex flex-wrap gap-2 pt-1"><Button variant="outline" size="sm" asChild><Link to="/seo">Open Search</Link></Button><Button size="sm" asChild><Link to="/studio?new=1">Write a draft</Link></Button></div>
       </div>
     </div>
   )
@@ -225,9 +226,9 @@ function RadarWorkspace() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Discover"
-        title={brandName ? <>Radar <span className="text-muted-foreground">·</span> {brandName}</> : 'Radar'}
-        lede="Topics worth writing about, with the evidence behind each one. Measured, observed and imagined are labelled separately — nothing refreshes or publishes on its own."
+        eyebrow="Opportunities · Topics"
+        title={brandName ? <>Topics <span className="text-muted-foreground">·</span> {brandName}</> : 'Topics'}
+        lede="Topics worth writing about, with the evidence behind each one. Measured, observed and imagined stay labelled. Opening this page does not refresh a feed or publish."
         meta={brandKey ? <>
           <button onClick={() => setSourcesOpen(true)} className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"><Database className="h-3.5 w-3.5" />Feed {feedAt ? ago(feedAt) : 'never fetched'}{radar?.source.latest?.status === 'unavailable' && <span className="text-oxide">· last refresh failed</span>}</button>
           <button onClick={() => setTuneOpen(true)} className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"><SlidersHorizontal className="h-3.5 w-3.5" />Watching {selectedWatch?.topics.length ?? 0} topic{selectedWatch?.topics.length === 1 ? '' : 's'}</button>
@@ -238,16 +239,16 @@ function RadarWorkspace() {
         </div> : undefined}
       />
 
-      <Link className="inline-flex items-center gap-2 text-sm text-patina underline-offset-4 hover:underline" to="/seo?tab=competitors">Review competitor website evidence <ArrowLeft className="h-3 w-3 rotate-180" /></Link>
+      <Link className="inline-flex items-center gap-2 text-sm text-patina underline-offset-4 hover:underline" to="/studio?new=1">Write from a blank draft instead <ArrowLeft className="h-3 w-3 rotate-180" /></Link>
 
-      {error && <Notice tone="error">{error}</Notice>}
+      {error && <RecoveryNotice raw={error} />}
       {notice && <Notice tone="ok">{notice}</Notice>}
 
       {registryLoaded && !workspaces.length && !error && <Void reason="No workspaces are available in the registry." />}
       {workspaceId && !brandKey && registryLoaded && (
         <section className="panel space-y-4 p-5">
-          <div><p className="font-medium">Radar works one brand at a time.</p><p className="mt-1 text-sm text-muted-foreground">Topics, exclusions and evidence are kept per brand so one brand's signals never leak into another's.</p></div>
-          {scopedBrands.length ? <div className="flex flex-wrap gap-2">{scopedBrands.map((b) => <Button key={b.key} variant="outline" size="sm" onClick={() => setContext({ workspaceId, brandKey: b.key })}>{b.name}</Button>)}</div> : <Void reason="No registered brands are available for this workspace. Add a website with a brand in Site & Search." />}
+          <div><p className="font-medium">Topics work one brand at a time.</p><p className="mt-1 text-sm text-muted-foreground">Pick a brand above, or choose one here. Signals stay with that brand.</p></div>
+          {scopedBrands.length ? <div className="flex flex-wrap gap-2">{scopedBrands.map((b) => <Button key={b.key} variant="outline" size="sm" onClick={() => setContext({ workspaceId, brandKey: b.key })}>{b.name}</Button>)}</div> : <Void reason="No brand is available for this workspace. Add a website with a brand in Search, or write without one." />}
         </section>
       )}
 

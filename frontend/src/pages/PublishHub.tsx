@@ -51,10 +51,10 @@ export default function PublishHub() {
       <PageHeader
         eyebrow="Distribute"
         title="Publish"
-        lede="Post to accounts you own, with preflight, pacing and recovery. Every action below says whether it saves, prepares or actually posts."
+        lede="Post only when you mean to. Saving a draft does not publish. Social accounts are optional."
         actions={<>
-          <Button variant="outline" asChild><Link to="/campaigns"><Target />Campaigns</Link></Button>
-          <Button asChild><Link to="/compose"><SendHorizontal />Quick post</Link></Button>
+          <Button variant="outline" asChild><Link to="/queue"><ListChecks />Check queue</Link></Button>
+          <Button asChild><Link to="/compose"><SendHorizontal />New post</Link></Button>
         </>}
       />
 
@@ -62,7 +62,7 @@ export default function PublishHub() {
 
       {noAccounts ? (
         <section className="panel grid gap-6 p-6 md:grid-cols-[1fr_auto] md:items-center">
-          <div><p className="font-display text-xl font-semibold">Social publishing is optional.</p><p className="mt-1 max-w-xl text-sm text-muted-foreground">You can use RockBase for site health, search and content without connecting a single account. When you want to post, connect accounts you own in Setup — sessions stay on this machine.</p></div>
+          <div><p className="font-display text-xl font-semibold">No social account yet.</p><p className="mt-1 max-w-xl text-sm text-muted-foreground">You can write and review a site without connecting one. Connect an account you own when you want to post. Sessions stay on this machine.</p></div>
           <Button variant="outline" asChild><Link to="/accounts">Connect an account<ArrowRight /></Link></Button>
         </section>
       ) : (
@@ -78,15 +78,15 @@ export default function PublishHub() {
         </section>
       )}
 
-      <section aria-labelledby="contract" className="space-y-3">
-        <SectionTitle id="contract">What each action does</SectionTitle>
-        <ol className="grid gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-2 xl:grid-cols-4">
+      <details className="space-y-3">
+        <summary className="cursor-pointer text-sm text-muted-foreground">What each action actually does</summary>
+        <ol className="mt-3 grid gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-2 xl:grid-cols-4">
           <Contract icon={FileText} title="Save draft" body="Keeps text in Studio or Compose. Nothing leaves RockBase." effect={<EffectTag effect="local" />} />
           <Contract icon={CalendarClock} title="Schedule Draft (Campaigns)" body="At the chosen time, RockBase prepares a Compose draft for review. It does not post. There is no separate scheduler that publishes automatically." effect={<EffectTag effect="local">Prepares a draft · does not post</EffectTag>} />
           <Contract icon={Play} title="Start Bulk Post" body="Runs preflight, then posts to the selected accounts through a paced queue. This is the step that publishes." effect={<EffectTag effect="external" />} />
           <Contract icon={Activity} title="Completed" body="The platform accepted the post. It is execution status — not reach, engagement or revenue." effect={<span className="text-[11px] text-muted-foreground">Status, not outcome</span>} />
         </ol>
-      </section>
+      </details>
 
       <section aria-labelledby="recent" className="space-y-3">
         <SectionTitle id="recent" aside={<Link to="/activity" className="hover:text-foreground">Full activity →</Link>}>Recent activity</SectionTitle>

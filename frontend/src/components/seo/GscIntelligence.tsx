@@ -35,7 +35,7 @@ function ModeOff() {
   return (
     <div className="panel flex items-start gap-3 p-5">
       <Lock className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
-      <div><p className="font-medium">Search Console runs in Local Mode only</p><p className="mt-1 text-sm text-muted-foreground">No credential request or Search Console data is sent from Server Mode. Start RockBase in Local Mode on the computer that owns the Google connection.</p><Badge variant="outline" className="mt-3">Disabled in Server Mode</Badge></div>
+      <div><p className="font-medium">Google Search isn’t available in Server mode</p><p className="mt-1 text-sm text-muted-foreground">No credential request is sent from this server. You can still write. Start Local mode on the computer that owns the Google connection if you need a report.</p><Button size="sm" className="mt-3" variant="outline" asChild><Link to="/studio?new=1">Write a draft</Link></Button></div>
     </div>
   )
 }

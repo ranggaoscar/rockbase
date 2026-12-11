@@ -9,6 +9,15 @@ import { parse } from 'csv-parse';
 import * as fs from 'fs';
 import { sessionHealthService } from '../services/SessionHealthService';
 import { accountPublicPayload, accountPublicSelect, normalizeAccountInput, normalizeImportedCookies } from '../utils/accountPayload';
+import {
+  importCookieBundle,
+  getOnboardingSummary,
+  listOnboarding,
+  parseOnboardingListQuery,
+  selectVerificationCandidates,
+} from '../services/AccountOnboardingService';
+import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
+import { resolveProxyAssignment, ProxyValidationError } from '../services/ProxyAssignmentService';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -137,6 +146,120 @@ router.post('/session-sweep', automationGuard, async (req: AuthRequest, res: Res
   }
 });
 
+// ── Onboarding: derived state summary + paged list ───────────────────────
+// Declared before /:id so "onboarding" is never treated as an account id.
+router.get('/onboarding', async (_req: AuthRequest, res: Response) => {
+  try {
+    res.json(await getOnboardingSummary());
+  } catch (err) {
+    console.error('Onboarding summary error:', err);
+    res.status(500).json({ error: 'Failed to read onboarding summary' });
+  }
+});
+
+router.get('/onboarding/accounts', async (req: AuthRequest, res: Response) => {
+  try {
+    const query = parseOnboardingListQuery(req.query as Record<string, unknown>);
+    const { accounts, total } = await listOnboarding(query);
+    res.json({
+      accounts,
+      page: {
+        limit: query.limit,
+        offset: query.offset,
+        total,
+        hasMore: query.offset + accounts.length < total,
+      },
+    });
+  } catch (err) {
+    const message = (err as Error).message;
+    if (/platform must|state must|limit must|offset must/.test(message)) {
+      res.status(400).json({ error: message });
+      return;
+    }
+    console.error('Onboarding list error:', err);
+    res.status(500).json({ error: 'Failed to list onboarding accounts' });
+  }
+});
+
+// ── Cookie bundle import ─────────────────────────────────────────────────
+// One request, many accounts, per-row outcome. Login stays manual; this only
+// transplants already-captured cookie jars (same operator, same or new machine).
+router.post(
+  '/import-cookies-bundle',
+  noStore,
+  requireSecretAdmin,
+  requireLocalSecretOrigin,
+  async (req: AuthRequest, res: Response) => {
+    const bundle = req.body?.bundle ?? req.body?.accounts;
+    const autoVerify = req.body?.autoVerify !== false;
+    try {
+      const report = await importCookieBundle(bundle, { autoVerify });
+      res.json(report);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (/bundle must|bundle is limited/.test(message)) {
+        res.status(400).json({ error: message });
+        return;
+      }
+      console.error('Cookie bundle import error:', err);
+      res.status(500).json({ error: 'Failed to import cookie bundle' });
+    }
+  },
+);
+
+// ── Verification batches (background, sequential) ────────────────────────
+router.post('/verify-batch', automationGuard, async (req: AuthRequest, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const selection = await selectVerificationCandidates({
+      accountIds: Array.isArray(body.accountIds) ? body.accountIds.map(String) : undefined,
+      platform: typeof body.platform === 'string' ? body.platform : undefined,
+      limit: body.limit === undefined ? undefined : Number(body.limit),
+    });
+    if (selection.accountIds.length === 0) {
+      res.status(400).json({
+        error: 'NO_ELIGIBLE_ACCOUNTS',
+        message: 'No accounts with a saved session are eligible for verification.',
+      });
+      return;
+    }
+    const label = typeof body.label === 'string' && body.label.trim()
+      ? body.label.trim()
+      : `manual:${new Date().toISOString()}`;
+    const batch = await createVerificationBatch(selection.accountIds, label);
+    if (!batch.queued) {
+      res.status(503).json({
+        error: 'QUEUE_UNAVAILABLE',
+        message: 'Redis queue is unavailable; verification was not queued.',
+      });
+      return;
+    }
+    res.status(202).json({ ...batch, skipped: selection.skipped });
+  } catch (err) {
+    const message = (err as Error).message;
+    if (/platform must/.test(message)) {
+      res.status(400).json({ error: message });
+      return;
+    }
+    console.error('Verification batch create error:', err);
+    res.status(500).json({ error: 'Failed to queue verification batch' });
+  }
+});
+
+router.get('/verify-batch/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const batch = await redisBatchStore.read(String(req.params.id));
+    if (!batch) {
+      res.status(404).json({ error: 'Verification batch not found' });
+      return;
+    }
+    res.json({ batch });
+  } catch (err) {
+    console.error('Verification batch read error:', err);
+    res.status(503).json({ error: 'QUEUE_UNAVAILABLE', message: 'Verification progress is unavailable while Redis is down.' });
+  }
+});
+
 router.get('/:id', async (req: AuthRequest, res: Response) => {
   const id = String(req.params.id);
   try {
@@ -192,7 +315,7 @@ router.post('/:id/check-session', automationGuard, async (req: AuthRequest, res:
 });
 
 router.post('/', async (req: AuthRequest, res: Response) => {
-  const { username, password, platform, email, proxy, brandTag, notes } = req.body;
+  const { username, password, platform, email, proxy, proxyId, brandTag, notes } = req.body;
 
   try {
     const normalized = normalizeAccountInput({ username, platform });
@@ -216,13 +339,19 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     if (brandTag) data.brandTag = brandTag;
     if (notes) data.notes = notes;
 
-    // Parse proxy string "host:port:user:pass" and store as notes for now
-    if (proxy) data.notes = `${notes ? notes + '\n' : ''}proxy:${proxy}`;
+    // A proxy is an account requirement, not a note. resolveProxyAssignment
+    // parses/reuses/creates the Proxy row so BrowserManager actually uses it.
+    const proxyAssignment = await resolveProxyAssignment(prisma as any, { proxyId, proxy });
+    if (proxyAssignment.proxyId !== undefined) data.proxyId = proxyAssignment.proxyId;
 
     const account = await prisma.socialAccount.create({ data, select: accountPublicSelect as any });
     res.status(201).json({ account: accountPublicPayload(account as any) });
   } catch (err: any) {
     console.error('Create account error:', err);
+    if (err instanceof ProxyValidationError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
@@ -252,8 +381,18 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
       if (req.body.username !== undefined) data.username = normalized.username;
       if (req.body.platform !== undefined) data.platform = normalized.platform;
     }
-    for (const field of ['email', 'proxyId', 'brandTag', 'notes', 'autoReplyEnabled', 'autoDmEnabled', 'replyTemplate', 'dmTemplate'] as const) {
+    for (const field of ['email', 'brandTag', 'notes', 'autoReplyEnabled', 'autoDmEnabled', 'replyTemplate', 'dmTemplate'] as const) {
       if (req.body[field] !== undefined) data[field] = req.body[field];
+    }
+
+    // Proxy changes go through the resolver: host:port[:user:pass] creates or
+    // reuses a Proxy row, proxyId validates, null detaches.
+    if (req.body.proxyId !== undefined || req.body.proxy !== undefined) {
+      const assignment = await resolveProxyAssignment(prisma as any, {
+        proxyId: req.body.proxyId,
+        proxy: req.body.proxy,
+      });
+      if (assignment.proxyId !== undefined) data.proxyId = assignment.proxyId;
     }
 
     if (password) {
@@ -264,6 +403,10 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
     res.json({ account: accountPublicPayload(account as any) });
   } catch (err: any) {
     console.error('Update account error:', err);
+    if (err instanceof ProxyValidationError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
@@ -322,7 +465,7 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
       results.push(row);
 
       try {
-        const { username, email, password, platform, brandTag } = row;
+        const { username, email, password, platform, brandTag, proxy, proxyId } = row;
         
         if (!username || !platform) {
           errors.push(`Row ${rowNumber}: Username and Platform are required`);
@@ -335,6 +478,11 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
         }
 
         const normalized = normalizeAccountInput({ username, platform });
+        // Optional proxy column: "host:port" or "host:port:user:pass".
+        const proxyAssignment = await resolveProxyAssignment(prisma as any, {
+          proxyId: proxyId || undefined,
+          proxy: proxy || undefined,
+        });
 
         await prisma.socialAccount.create({
           data: {
@@ -347,6 +495,7 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
             warmingDay: 0,
             warmingStartDate: new Date(),
             workspaceId: 'workspace-default',
+            ...(proxyAssignment.proxyId !== undefined ? { proxyId: proxyAssignment.proxyId } : {}),
           }
         });
         successCount++;

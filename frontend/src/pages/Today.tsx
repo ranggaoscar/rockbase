@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { ArrowRight, FileText, Loader2, RotateCw } from 'lucide-react'
+import { ArrowRight, FileText, Loader2, PenLine, Radar, SendHorizontal } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { GradeTag, Notice, SectionTitle, SourcePill, ago, type SourceStatus } from '@/components/growth/grammar'
 import { useWorkContext } from '@/lib/brandRegistry'
@@ -13,6 +13,7 @@ import { studioApi, type StudioDraftSummary } from '@/lib/drafts'
 import { competitorItems, destination, fixItems, freshness, operationItems, radarItems, rankWorkItems, searchItems, studioItems, type GrowthBlockers, type WorkItem, type WorkScope } from '@/lib/workQueue'
 import { competitorApi } from '@/lib/competitors'
 import { useAppStore } from '@/store/useAppStore'
+import { cn } from '@/lib/utils'
 import type { StoneLayer } from '@/components/growth/StoneMonolith'
 
 const StoneMonolith = lazy(() => import('@/components/growth/StoneMonolith'))
@@ -43,7 +44,7 @@ export default function Today() {
     let drafts: StudioDraftSummary[] = []
     const query = { workspace_id: workspaceId }
     const read = async (name: string, fn: () => Promise<void>) => {
-      try { await fn() } catch { sources.push({ name, status: 'error', detail: 'Unavailable — not zero. No finding inferred.' }) }
+      try { await fn() } catch { sources.push({ name, status: 'error', detail: 'Could not read this source. Nothing was inferred, and it is not zero.' }) }
     }
     void Promise.all([
       read('SEO / GSC', async () => {
@@ -117,40 +118,75 @@ export default function Today() {
   function follow(item: WorkItem) { setContext({ workspaceId: item.scope.workspaceId, brandKey: item.scope.brandKey, websiteId: item.scope.websiteId || '' }) }
   const loading = !current && ready
   const layers: StoneLayer[] = [
-    { key: 'discover', label: 'Discover', tone: '--signal', value: current ? current.items.filter(i => i.kind === 'radar').length : null, detail: 'Cached candidates, not audience growth' },
-    { key: 'analyze', label: 'Analyze', tone: '--patina', value: current ? current.items.filter(i => ['fix','search'].includes(i.kind)).length : null, detail: 'Crawl/search candidates, not completed fixes' },
-    { key: 'create', label: 'Create', tone: '--chalk', value: current?.drafts.length ?? null, detail: 'Drafts, not publications' },
+    { key: 'opportunities', label: 'Opportunities', tone: '--signal', value: current ? current.items.filter(i => ['radar', 'fix', 'search', 'competitor'].includes(i.kind)).length : null, detail: 'Cached signals, not a growth score' },
+    { key: 'search', label: 'Search', tone: '--patina', value: current ? current.items.filter(i => i.kind === 'fix' || i.kind === 'search').length : null, detail: 'Crawl and Search Console, if present' },
+    { key: 'create', label: 'Drafts', tone: '--chalk', value: current?.drafts.length ?? null, detail: 'Drafts, not publications' },
     { key: 'publish', label: 'Publish', tone: '--ember', value: current ? current.items.filter(i => i.kind === 'operations').length : null, detail: 'Blockers, not publishing volume' },
-    { key: 'measure', label: 'Measure', tone: '--ochre', value: null, detail: 'No combined growth score' },
+    { key: 'results', label: 'Results', tone: '--ochre', value: null, detail: 'No combined growth score' },
   ]
-  return <div className="space-y-7">
-    <section className="panel sheen grid gap-4 overflow-hidden rounded-[28px] px-5 py-6 sm:px-8 lg:grid-cols-[minmax(0,1fr)_280px]">
-      <div className="min-w-0 self-center"><p className="eyebrow">Today · {new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</p>
-        <h1 className="font-display mt-3 max-w-[20ch] text-4xl font-semibold leading-[1.05] sm:text-5xl">Your next five moves</h1>
-        <p className="mt-3 text-sm text-muted-foreground">{ctx.label} · {ctx.brandKey ? 'One brand' : 'Authorized brands in this workspace'}</p>
-        <p className="mt-3 max-w-xl text-sm leading-relaxed text-muted-foreground">Evidence first. Review what blocks work, inspect measured opportunities, and move existing drafts forward. Nothing here runs a sync, crawl, AI call or publication.</p>
-        <a href="#priorities" className="mt-4 inline-flex items-center gap-2 text-sm text-patina">{loading ? 'Reading existing evidence…' : `${queue.length} priorities backed by available evidence`}<ArrowRight className="h-4 w-4" /></a>
+  const jobs = [
+    { id: 'write', to: '/studio?new=1', icon: PenLine, title: 'Write a draft', body: 'No Google, crawl, or social account needed.', cta: 'Start writing' },
+    { id: 'find', to: '/opportunities', icon: Radar, title: 'Find an opportunity', body: 'Search, topics and competitors in one place.', cta: 'Open opportunities' },
+    { id: 'publish', to: '/publish', icon: SendHorizontal, title: 'Publish or check the queue', body: 'Optional. Social accounts are not required to use RockBase.', cta: 'Open publish' },
+  ]
+  return <div className="space-y-8">
+    <section className="panel sheen grid gap-4 overflow-hidden rounded-[28px] px-5 py-5 sm:px-8 sm:py-6 lg:grid-cols-[minmax(0,1fr)_240px] lg:items-center">
+      <div className="min-w-0">
+        <p className="eyebrow">Home · {new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</p>
+        <h1 className="font-display mt-2 max-w-[18ch] text-3xl font-semibold leading-[1.08] sm:mt-3 sm:text-5xl sm:leading-[1.05]">What should we do for {ctx.registry.status === 'ready' ? ctx.label : 'this brand'}?</h1>
+        <p className="mt-2 max-w-xl text-sm leading-relaxed text-muted-foreground sm:mt-3">Pick one job. Writing works before anything is connected. Nothing on this page starts a crawl, a Google sync, an AI call, or a post.</p>
       </div>
-      <div className="hidden lg:block"><Suspense fallback={<div className="h-52" />}><StoneMonolith className="h-52" layers={layers} active={activeStage} onActive={setActiveStage} onSelect={i => navigate(destination({ workspaceId: ctx.workspaceId, brandKey: ctx.brandKey, brandName: ctx.label }, ['/trends','/seo','/studio','/publish','/results'][i]))} /></Suspense></div>
+      <div className="hidden lg:block" aria-hidden><Suspense fallback={<div className="h-44" />}><StoneMonolith className="h-44" layers={layers} active={activeStage} onActive={setActiveStage} onSelect={i => navigate(['/opportunities', '/seo', '/studio?new=1', '/publish', '/results'][i])} /></Suspense></div>
     </section>
-    {ctx.registry.status === 'error' && <Notice tone="error">Brand registry unavailable. No workspace data ranked.<Button size="sm" variant="outline" onClick={ctx.registry.retry}>Retry registry</Button></Notice>}
-    <section aria-labelledby="priorities" className="space-y-4">
-      <SectionTitle id="priorities" aside={<button onClick={() => setNonce(n => n+1)} className="inline-flex items-center gap-1" aria-label="Re-read cached sources"><RotateCw className="h-3.5 w-3.5" />Re-read cached data</button>}>Top priorities</SectionTitle>
-      <details className="text-xs leading-relaxed text-muted-foreground"><summary className="cursor-pointer">How priorities are chosen · deterministic, no AI</summary><p className="mt-2">Severity (0–30) + evidence confidence (0–20) + freshness (−30–15) + actionable impact (0–15) + urgency (0–20). Maximum two per source and, across brands, three per brand. Fewer than five is honest when evidence is insufficient. Opening a page does not complete work.</p></details>
-      {loading || ctx.registry.status === 'loading' ? <div className="panel p-6 text-sm text-muted-foreground" aria-busy><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Reading authorized cached sources…</div> : !queue.length ? <div className="panel-quiet p-6"><p className="font-medium">No supported priorities in the available data.</p><p className="mt-1 text-sm text-muted-foreground">Not an “all clear” or a growth result. Check source coverage below or continue in Studio.</p><Link to="/studio" className="mt-3 inline-block text-sm text-patina underline">Open Studio</Link></div> :
-        <ol className="panel divide-y divide-border overflow-hidden rounded-2xl">{queue.map((item, index) => <li key={item.id} className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-3 p-4 sm:p-5" data-priority-id={item.id}>
-          <span className="font-data mt-1 text-xs text-muted-foreground">{String(index+1).padStart(2,'0')}</span><div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 text-xs"><span className="font-semibold text-patina">{item.scope.brandName}</span><GradeTag grade={item.grade} /><span className="text-muted-foreground">{item.category}</span></div>
-            <h2 className="mt-2 text-base font-medium leading-snug [overflow-wrap:anywhere]">{item.title}</h2><p className="mt-2 text-[13px] leading-relaxed text-muted-foreground">{item.why}</p>
-            <div className="mt-3 border-l-2 border-patina/30 pl-3 text-xs leading-relaxed text-muted-foreground"><p className="font-medium text-foreground">Supporting evidence</p>{item.evidence.map((line,i) => <p key={i} className="[overflow-wrap:anywhere]">{line}</p>)}{item.alsoIn && <p>{item.alsoIn}</p>}</div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="text-[11px] text-muted-foreground">{item.source} · <strong className={item.freshness === 'current' ? 'text-patina' : 'text-ochre'}>{item.freshness}</strong> · {item.observedAt ? <time dateTime={item.observedAt}>{ago(item.observedAt)}</time> : 'date unknown'}</p><Button asChild size="sm" variant="outline"><Link to={item.primary.to} onClick={() => follow(item)}>{item.primary.label}<ArrowRight /></Link></Button></div>
-            <details className="mt-3 text-xs text-muted-foreground"><summary className="cursor-pointer">Why this priority? · {item.weight} points</summary><p className="mt-2">Severity {item.factors.severity} + confidence {item.factors.confidence} + freshness {item.factors.freshness} + actionable impact {item.factors.impact} + urgency {item.factors.urgency}. Stable ID breaks ties; diversity caps apply.</p><p className="mt-1">Evidence timestamp: {item.observedAt || 'unknown'}. Work ordering, not predicted growth.</p></details>
-          </div></li>)}</ol>}
+
+    <section aria-label="Start a job" className="grid gap-3 lg:grid-cols-3">
+      {jobs.map((job) => {
+        const Icon = job.icon
+        const primary = job.id === 'write'
+        return (
+          <Link key={job.id} to={job.to} data-job={job.id} className={cn('panel sheen flex min-h-11 min-w-0 flex-col rounded-2xl p-5 text-left transition-[border-color] hover:border-[hsl(var(--line-strong))]', primary && 'border-patina/40')}>
+            <Icon className={cn('h-4 w-4', primary ? 'text-patina' : 'text-muted-foreground')} />
+            <span className="font-display mt-4 text-xl font-semibold">{job.title}</span>
+            <span className="mt-2 flex-1 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{job.body}</span>
+            <span className="mt-4 inline-flex items-center gap-1 text-sm text-patina">{job.cta}<ArrowRight className="h-4 w-4" /></span>
+          </Link>
+        )
+      })}
     </section>
-    <div className="grid gap-7 lg:grid-cols-2"><section className="space-y-3" aria-labelledby="coverage"><SectionTitle id="coverage">Source coverage</SectionTitle><div className="panel space-y-3 p-4">{current?.sources.map((s,i) => <div key={i} className="space-y-1"><SourcePill name={s.name} status={s.status} /><p className="text-xs leading-relaxed text-muted-foreground">{s.detail}</p></div>)}{!current && <p className="text-sm text-muted-foreground">No completed source read yet.</p>}</div><p className="text-xs text-muted-foreground">{current ? `Read ${new Date(current.checkedAt).toLocaleTimeString()}. ` : ''}Missing or stale data is not zero. Queue state and editorial readiness do not measure reach, engagement or conversion.</p></section>
-      <section className="space-y-3" aria-labelledby="continue"><SectionTitle id="continue" aside={<Link to="/studio">Studio →</Link>}>Continue existing work</SectionTitle>{!current?.drafts.length ? <p className="text-sm text-muted-foreground">No active server-side drafts loaded in this scope.</p> : <ul className="panel divide-y divide-border">{current.drafts.slice(0,4).map(d => {
-        const scope = { workspaceId: ctx.workspaceId, brandKey: d.brandKey || '', brandName: ctx.workspace?.brands.find(b=>b.key===d.brandKey)?.name || 'Unassigned' }
-        return <li key={d.id}><Link className="row-hover flex items-start gap-3 p-3" to={destination(scope, `/studio/s/${encodeURIComponent(d.id)}`)} onClick={() => setContext({ workspaceId: scope.workspaceId, brandKey: scope.brandKey })}><FileText className="mt-1 h-4 w-4 shrink-0" /><span className="min-w-0"><span className="block truncate text-sm">{d.title || 'Untitled'}</span><span className="text-xs text-muted-foreground">{scope.brandName} · {d.status} · {d.distribution.posts.length} distribution references</span></span></Link></li>
-      })}</ul>}</section></div>
+
+    {ctx.registry.status === 'error' && <Notice tone="error" action={<Button size="sm" variant="outline" onClick={ctx.registry.retry}>Retry brand list</Button>}>The brand list didn’t load. You can still start a draft; if the workspace cannot be confirmed, it stays in this browser. {ctx.registry.message}</Notice>}
+
+    <section aria-labelledby="continue" className="space-y-3">
+      <SectionTitle id="continue" aside={<Link to="/studio">All drafts</Link>}>Continue</SectionTitle>
+      {loading || ctx.registry.status === 'loading' ? <div className="panel p-5 text-sm text-muted-foreground" aria-busy><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Looking for drafts…</div>
+        : !current?.drafts.length ? <p className="text-sm text-muted-foreground">No draft to continue for this brand. Start one above — it saves in RockBase and does not post.</p>
+        : <ul className="panel divide-y divide-border overflow-hidden rounded-2xl">{current.drafts.slice(0, 3).map(d => {
+          const scope = { workspaceId: ctx.workspaceId, brandKey: d.brandKey || '', brandName: ctx.workspace?.brands.find(b => b.key === d.brandKey)?.name || 'Unassigned' }
+          return <li key={d.id}><Link className="row-hover flex min-h-11 items-start gap-3 p-4" to={destination(scope, `/studio/s/${encodeURIComponent(d.id)}`)} onClick={() => setContext({ workspaceId: scope.workspaceId, brandKey: scope.brandKey })}><FileText className="mt-0.5 h-4 w-4 shrink-0 text-patina" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{d.title || 'Untitled draft'}</span><span className="text-xs text-muted-foreground">{scope.brandName}{d.status ? ` · ${d.status}` : ''} · opens the editor, does not post</span></span></Link></li>
+        })}</ul>}
+    </section>
+
+    <section aria-labelledby="look" className="space-y-3">
+      <SectionTitle id="look" aside={<button onClick={() => setNonce(n => n + 1)} className="inline-flex min-h-11 items-center gap-1">Re-read saved data</button>}>Worth a look</SectionTitle>
+      <details className="text-xs leading-relaxed text-muted-foreground"><summary className="cursor-pointer">How these are ordered</summary><p className="mt-2">Saved evidence only. Severity, confidence, freshness and whether you can act on it. At most two per source. Opening a page does not complete the work, and a short list is not an all-clear.</p></details>
+      {loading || ctx.registry.status === 'loading' ? <div className="panel p-5 text-sm text-muted-foreground" aria-busy>Reading saved evidence…</div>
+        : !queue.length ? <div className="panel-quiet p-5"><p className="font-medium">Nothing saved to act on yet.</p><p className="mt-1 text-sm text-muted-foreground">That is not a growth result. Write now, or open Opportunities when you want to add a site, connect Google, or read topics.</p></div>
+        : <ol className="panel divide-y divide-border overflow-hidden rounded-2xl">{queue.slice(0, 3).map((item) => <li key={item.id} className="p-4 sm:p-5" data-priority-id={item.id}>
+          <div className="flex flex-wrap items-center gap-2 text-xs"><span className="font-semibold text-patina">{item.scope.brandName}</span><GradeTag grade={item.grade} /><span className="text-muted-foreground">{item.category}</span></div>
+          <h2 className="mt-2 text-base font-medium leading-snug [overflow-wrap:anywhere]">{item.title}</h2>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{item.why}</p>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-[11px] text-muted-foreground">{item.source} · {item.freshness === 'current' ? 'current' : item.freshness === 'stale' ? 'older — verify first' : 'date unknown'}{item.observedAt ? <> · <time dateTime={item.observedAt}>{ago(item.observedAt)}</time></> : null}</p>
+            <Button asChild size="sm"><Link to={item.primary.to} onClick={() => follow(item)}>{item.primary.label}<ArrowRight /></Link></Button>
+          </div>
+          <details className="mt-3 text-xs text-muted-foreground"><summary className="cursor-pointer">Evidence</summary><div className="mt-2 space-y-1">{item.evidence.map((line, i) => <p key={i} className="[overflow-wrap:anywhere]">{line}</p>)}{item.alsoIn && <p>{item.alsoIn}</p>}<p>Ordering only. Not predicted growth, reach, or a completed task.</p></div></details>
+        </li>)}</ol>}
+    </section>
+
+    <details className="text-sm">
+      <summary className="cursor-pointer text-muted-foreground">Where this came from</summary>
+      <div className="panel mt-3 space-y-3 p-4">{current?.sources.map((s, i) => <div key={i} className="space-y-1"><SourcePill name={s.name} status={s.status} /><p className="text-xs leading-relaxed text-muted-foreground">{s.detail}</p></div>)}{!current && <p className="text-sm text-muted-foreground">No completed read yet.</p>}</div>
+      <p className="mt-2 text-xs text-muted-foreground">{current ? `Read ${new Date(current.checkedAt).toLocaleTimeString()}. ` : ''}Missing data is not zero. Queue state is not reach, engagement, or conversion.</p>
+    </details>
   </div>
 }

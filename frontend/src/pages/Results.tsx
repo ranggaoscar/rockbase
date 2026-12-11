@@ -83,7 +83,7 @@ export default function Results() {
   return (
     <div className="space-y-12">
       <PageHeader
-        eyebrow="Measure"
+        eyebrow="Tools"
         title={<>Results <span className="text-muted-foreground">·</span> {ctx.label}</>}
         lede="What can actually be measured today, each number with its source, period and freshness. Things RockBase does not measure are shown as not measured — never estimated, never zero."
         actions={<Button variant="outline" onClick={() => setNonce((n) => n + 1)}><RotateCw />Re-read</Button>}
@@ -130,7 +130,7 @@ export default function Results() {
                 )}
               </div>
             )}
-            {gsc.status === 'stale' && <Notice tone="warn" action={<Button size="sm" variant="outline" asChild><Link to={`/seo?tab=search&site=${website?.id ?? ''}`}>Sync in Site &amp; Search</Link></Button>}>This report is {Math.round(ageDays(report.syncedAt))} days old. Syncing requests fresh data from Google.</Notice>}
+            {gsc.status === 'stale' && <Notice tone="warn" action={<Button size="sm" variant="outline" asChild><Link to={`/seo?tab=search&site=${website?.id ?? ''}`}>Open Search</Link></Button>}>This report is {Math.round(ageDays(report.syncedAt))} days old. A refresh requests data from Google. It does not run by itself.</Notice>}
             <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">{report.limitations.map((l, i) => <li key={i}>{l}</li>)}<li>Period-over-period changes are not attributed to any specific action or post.</li></ul>
           </>
         ) : gsc.status === 'loading' ? <div className="h-32 animate-pulse rounded-lg bg-secondary/40" /> : (

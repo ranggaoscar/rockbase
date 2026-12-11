@@ -1,4 +1,4 @@
-import { Worker, Job } from 'bullmq';
+import { Worker, Job, DelayedError } from 'bullmq';
 import { PrismaClient } from '@prisma/client';
 import { instagramPostingService } from '../services/InstagramPostingService';
 import { tiktokPostingService } from '../services/TikTokPostingService';
@@ -16,19 +16,14 @@ import { postingWorkerDeliveryIdentity } from '../utils/socialPostingIdempotency
 import { AccountExecutionLease, accountExecutionLockService } from '../services/AccountExecutionLockService';
 import { AccountPostingBudgetReservation, accountPostingBudgetService } from '../services/AccountPostingBudgetService';
 import { postResultService } from '../services/PostResultService';
+import { HUMAN_CONFIG, POSTING_WORKER_CONCURRENCY } from '../config/pacing';
+import { evaluatePostingGate } from './postingGate';
 
 const prisma = new PrismaClient();
 const durableIdempotency = new DurableIdempotencyService(prisma);
 const connection = {
   host: process.env.REDIS_HOST || '127.0.0.1',
   port: parseInt(process.env.REDIS_PORT || '6379'),
-};
-
-const HUMAN_CONFIG = {
-  throttle: { min: 30, max: 90 }, // seconds between ANY post globally (delay between different accounts)
-  batchDelay: 300, // 5 minutes between batches
-  maxBatchSize: 5, // Posts per batch before delaying
-  randomize: true
 };
 
 const workerState = {
@@ -130,7 +125,7 @@ async function resolveRemoteMediaPath(mediaUrl: string): Promise<string> {
 
 export const postingWorker = new Worker<PostJobData>(
   'automationQueue',
-  async (job: Job<PostJobData>) => {
+  async (job: Job<PostJobData>, token?: string) => {
     const { postId, accountId, content, mediaLocalPath: rawMediaPath, mediaUrls } = job.data;
     console.log(`[Worker] Processing job ${job.id} | post ${postId} | account ${accountId}`);
 
@@ -194,6 +189,37 @@ export const postingWorker = new Worker<PostJobData>(
 
         return { status: 'skipped', reason: 'duplicate_job_skipped_existing_success' };
       }
+    }
+
+    // ── Posting gate: active hours (08:00-22:00 WIB) + machine daily cap ──
+    // Deferral must happen before any lock, budget reservation or browser work,
+    // and must never consume a retry: moveToDelayed + DelayedError hands the job
+    // back to BullMQ scheduled for the next safe slot.
+    const gate = await evaluatePostingGate(job, token);
+    if (gate.deferred) {
+      console.log(`[Worker] Deferring job ${job.id} (${gate.reason}) until ${gate.until?.toISOString()}`);
+      logActivity({
+        workspaceId: post.workspaceId,
+        type: 'posting',
+        entityType: 'post',
+        entityId: postId,
+        accountId,
+        action: gate.reason === 'outside_active_hours'
+          ? 'posting_deferred_outside_active_hours'
+          : 'posting_deferred_machine_daily_cap',
+        status: 'skipped',
+        message: gate.reason === 'outside_active_hours'
+          ? `Post deferred until ${gate.until?.toISOString()} — outside 08:00-22:00 WIB`
+          : `Post deferred until ${gate.until?.toISOString()} — machine daily cap ${gate.capacityCap} reached`,
+        metadata: {
+          jobId: job.id,
+          reason: gate.reason,
+          until: gate.until?.toISOString(),
+          capacityUsed: gate.capacityUsed,
+          capacityCap: gate.capacityCap,
+        },
+      });
+      throw new DelayedError();
     }
 
     // ── Human-like Rate Limiting & Throttling ──
@@ -313,7 +339,7 @@ export const postingWorker = new Worker<PostJobData>(
 
         accountExecutionLock = await accountExecutionLockService.acquire(accountId);
         if (!accountExecutionLock) throw new Error('ACCOUNT_EXECUTION_LOCK_UNAVAILABLE');
-        postingBudgetReservation = await accountPostingBudgetService.reserve(accountId, deliveryIdentity().key, HUMAN_CONFIG.maxBatchSize);
+        postingBudgetReservation = await accountPostingBudgetService.reserve(accountId, deliveryIdentity().key, HUMAN_CONFIG.maxPerAccountPerDay);
         if (!postingBudgetReservation) throw new Error('ACCOUNT_DAILY_POSTING_BUDGET_EXHAUSTED');
         const delivery = await beginExternalDelivery();
         if (!delivery.shouldExecute) return { status: 'skipped', reason: delivery.reason };
@@ -383,7 +409,7 @@ export const postingWorker = new Worker<PostJobData>(
 
         accountExecutionLock = await accountExecutionLockService.acquire(accountId);
         if (!accountExecutionLock) throw new Error('ACCOUNT_EXECUTION_LOCK_UNAVAILABLE');
-        postingBudgetReservation = await accountPostingBudgetService.reserve(accountId, deliveryIdentity().key, HUMAN_CONFIG.maxBatchSize);
+        postingBudgetReservation = await accountPostingBudgetService.reserve(accountId, deliveryIdentity().key, HUMAN_CONFIG.maxPerAccountPerDay);
         if (!postingBudgetReservation) throw new Error('ACCOUNT_DAILY_POSTING_BUDGET_EXHAUSTED');
         const delivery = await beginExternalDelivery();
         if (!delivery.shouldExecute) return { status: 'skipped', reason: delivery.reason };
@@ -630,7 +656,7 @@ export const postingWorker = new Worker<PostJobData>(
     // Concurrency 1 — multiple accounts posting from same IP triggers IG
     // bot detection and ECONNRESET. Serialize so each post has clean
     // connection state and reduces rate-limit risk.
-    concurrency: 1,
+    concurrency: POSTING_WORKER_CONCURRENCY,
     // Instagram posting flow can take 3-5 min (warmup browse, click + waitFor
     // selectors, upload processing, caption type, share, verify). Default
     // lockDuration (30s) is far too short — worker loses lock mid-flow and
@@ -646,7 +672,7 @@ export const postingWorker = new Worker<PostJobData>(
 
 postingWorker.on('ready', () => {
   console.log('[PostingWorker] Worker is ready and listening to automationQueue');
-  logger.info('PostingWorker ready', { pid: process.pid, concurrency: 1 });
+  logger.info('PostingWorker ready', { pid: process.pid, concurrency: POSTING_WORKER_CONCURRENCY });
 });
 
 postingWorker.on('error', (err) => {
