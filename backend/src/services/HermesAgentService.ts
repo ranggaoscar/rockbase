@@ -20,7 +20,7 @@ import {
   type SkippedAccount,
 } from './PostabilityService';
 import { logActivity } from './ActivityLogService';
-import { HUMAN_ACTIVE_WINDOW, HUMAN_CONFIG, POSTING_WORKER_CONCURRENCY } from '../config/pacing';
+import { HUMAN_ACTIVE_WINDOW, HUMAN_CONFIG, POSTING_DAILY_CAP_PER_MACHINE, POSTING_WORKER_CONCURRENCY } from '../config/pacing';
 
 const prisma = new PrismaClient();
 
@@ -743,6 +743,12 @@ export interface AgentCapacityView {
     batchSize: number;
     maxPerAccountPerDay: number;
     maxAccountsPerSubmit: number;
+    dailyPostingCapPerMachine: number;
+  };
+  dailyCapacity: {
+    cap: number;
+    usedToday: number | null;
+    remaining: number | null;
   };
   activeHours: {
     timeZone: string;
@@ -775,6 +781,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
 export async function buildAgentCapacity(deps: {
   queue?: { getJobCounts(...states: string[]): Promise<Record<string, number>> } | null;
   browserMetrics?: { activeContexts: number; activePages: number };
+  usedTodayProbe?: () => Promise<number>;
 } = {}): Promise<AgentCapacityView> {
   const [total, byPlatformRows, byHealthRows, withoutSession] = await Promise.all([
     prisma.socialAccount.count({ where: { workspaceId: 'workspace-default' } }),
@@ -812,6 +819,15 @@ export async function buildAgentCapacity(deps: {
     byHealth[key] = (byHealth[key] ?? 0) + row._count._all;
   }
 
+  let usedToday: number | null = null;
+  if (deps.usedTodayProbe) {
+    try {
+      usedToday = await withTimeout(deps.usedTodayProbe(), 2500);
+    } catch {
+      usedToday = null;
+    }
+  }
+
   return {
     generatedAt: new Date().toISOString(),
     automationEnabled: process.env.AUTOMATION_ENABLED === 'true',
@@ -832,11 +848,17 @@ export async function buildAgentCapacity(deps: {
       batchSize: HUMAN_CONFIG.maxBatchSize,
       maxPerAccountPerDay: HUMAN_CONFIG.maxPerAccountPerDay,
       maxAccountsPerSubmit: HERMES_AGENT_MAX_ACCOUNTS_PER_SUBMIT,
+      dailyPostingCapPerMachine: POSTING_DAILY_CAP_PER_MACHINE,
+    },
+    dailyCapacity: {
+      cap: POSTING_DAILY_CAP_PER_MACHINE,
+      usedToday,
+      remaining: usedToday === null ? null : Math.max(0, POSTING_DAILY_CAP_PER_MACHINE - usedToday),
     },
     activeHours: {
       timeZone: HUMAN_ACTIVE_WINDOW.timeZone,
       window: `${String(HUMAN_ACTIVE_WINDOW.startHour).padStart(2, '0')}:00-${String(HUMAN_ACTIVE_WINDOW.endHour).padStart(2, '0')}:00`,
-      enforcedByPostingWorker: false,
+      enforcedByPostingWorker: true,
       withinWindowNow: isWithinActiveWindow(),
     },
   };

@@ -79,19 +79,28 @@ Honest runtime + inventory numbers, never estimates dressed as facts:
     "batchDelaySeconds": 300,
     "batchSize": 5,
     "maxPerAccountPerDay": 3,
-    "maxAccountsPerSubmit": 20
+    "maxAccountsPerSubmit": 20,
+    "dailyPostingCapPerMachine": 60
   },
-  "activeHours": { "timeZone": "Asia/Jakarta", "window": "08:00-22:00", "enforcedByPostingWorker": false, "withinWindowNow": true }
+  "dailyCapacity": { "cap": 60, "usedToday": 18, "remaining": 42 },
+  "activeHours": { "timeZone": "Asia/Jakarta", "window": "08:00-22:00", "enforcedByPostingWorker": true, "withinWindowNow": true }
 }
 ```
 
 `redis.reachable: false` means the queue could not be probed within 2.5s — the read
-never hangs. `activeHours.enforcedByPostingWorker` is reported as `false` until the
-posting worker enforces the window (today only the engagement/campaign workers do).
+never hangs. `activeHours.enforcedByPostingWorker: true` now reflects real worker
+behaviour: a job that reaches the worker outside 08:00-22:00 WIB is **deferred**, not
+failed, to the next 08:00 WIB (job state `delayed`, post stays `pending`, audit action
+`posting_deferred_outside_active_hours`).
+
+`dailyCapacity` is the machine-wide ceiling (`POSTING_DAILY_CAP_PER_MACHINE`, default
+60 per WIB day): a Redis counter is consumed per posting attempt and, when exhausted,
+the job is deferred to tomorrow 08:00 WIB (`posting_deferred_machine_daily_cap`).
+`usedToday: null` means Redis was unreachable — unknown, never assumed zero.
 
 Capacity reality with no proxies: one IP, worker concurrency 1, 30-90s throttle and a
 5 minute batch pause put the safe ceiling at roughly 50-80 posts per day per machine.
-`maxPerAccountPerDay` is a hard cap, not a daily target.
+`maxPerAccountPerDay` and `dailyPostingCapPerMachine` are hard caps, not targets.
 
 ## POST /internal/hermes/posts
 
@@ -275,8 +284,9 @@ reported as success.
 
 - session onboarding / login automation — login stays human-controlled; the API
   reports `hasSession`, imports prepared cookie bundles, and queues verification
-- enforced active hours in the posting worker (reported as `false` today)
-- proxy assignment on account creation
+- proxy *rotation* across accounts (a proxy can be assigned per account via
+  `proxy`/`proxyId` in `POST /api/accounts` and the CSV import `proxy` column, but
+  nothing rotates or retries through a different proxy yet)
 
 ## Agent examples
 

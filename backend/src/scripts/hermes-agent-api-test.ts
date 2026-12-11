@@ -228,7 +228,17 @@ async function main() {
     assert.strictEqual(capacity.inventory.byPlatform.TikTok, 1);
     assert.strictEqual(capacity.limits.maxPerAccountPerDay, 3, 'daily cap must be 3 per account');
     assert.strictEqual(capacity.limits.workerConcurrency, 1, 'single-IP concurrency must stay at 1');
-    assert.strictEqual(capacity.activeHours.enforcedByPostingWorker, false, 'active hours are not enforced by the posting worker yet');
+    assert.strictEqual(capacity.limits.dailyPostingCapPerMachine, 60, 'machine cap must default to 60 posts/day');
+    assert.strictEqual(capacity.dailyCapacity.usedToday, null, 'usage is unknown when no probe is supplied');
+    assert.strictEqual(capacity.activeHours.enforcedByPostingWorker, true, 'posting worker enforces active hours');
+
+    const capacityWithUsage = await service.buildAgentCapacity({
+      queue: null,
+      usedTodayProbe: async () => 12,
+    });
+    assert.strictEqual(capacityWithUsage.dailyCapacity.usedToday, 12);
+    assert.strictEqual(capacityWithUsage.dailyCapacity.remaining, 48);
+    assert.strictEqual(capacityWithUsage.redis.reachable, false, 'queue-less capacity must not claim Redis');
 
     if (previousToken === undefined) delete process.env.HERMES_INTERNAL_API_TOKEN;
     else process.env.HERMES_INTERNAL_API_TOKEN = previousToken;

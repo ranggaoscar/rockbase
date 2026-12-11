@@ -27,6 +27,7 @@ import {
   selectVerificationCandidates,
 } from '../services/AccountOnboardingService';
 import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
+import { postingCapacityGuard } from '../services/PostingCapacityGuard';
 import {
   HERMES_AGENT_MAX_ACCOUNTS_PER_SUBMIT,
   HERMES_AGENT_SUBMIT_SCOPE,
@@ -148,6 +149,7 @@ router.get('/capacity', async (_req: Request, res: Response) => {
     const capacity = await buildAgentCapacity({
       queue: agentQueue,
       browserMetrics: browserManager.getMetrics(),
+      usedTodayProbe: () => postingCapacityGuard.usedToday(),
     });
     res.json(capacity);
   } catch (error) {

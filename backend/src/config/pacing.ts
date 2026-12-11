@@ -40,3 +40,45 @@ export const HUMAN_ACTIVE_WINDOW = {
   startHour: 8,
   endHour: 22,
 } as const;
+
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Machine-wide posting ceiling per WIB day. With one IP and worker concurrency
+ * 1 the measured safe zone is 50-80 posts/day, so 60 is the default guard rail
+ * (a cap on top of the per-account budget, never a target).
+ */
+export const POSTING_DAILY_CAP_PER_MACHINE = Math.floor(
+  positiveNumber(process.env.POSTING_DAILY_CAP_PER_MACHINE, 60),
+);
+
+export interface ActiveWindowStatus {
+  within: boolean;
+  windowStart: Date;
+  windowEnd: Date;
+  nextStart: Date;
+}
+
+/**
+ * Active-hours decision in WIB, DST-free (fixed UTC+7).
+ * Outside the window the next start is the following 08:00 WIB.
+ */
+export function resolveActiveWindow(now: Date = new Date()): ActiveWindowStatus {
+  const dayStartMs = Math.floor((now.getTime() + WIB_OFFSET_MS) / DAY_MS) * DAY_MS - WIB_OFFSET_MS;
+  const windowStart = new Date(dayStartMs + HUMAN_ACTIVE_WINDOW.startHour * 60 * 60 * 1000);
+  const windowEnd = new Date(dayStartMs + HUMAN_ACTIVE_WINDOW.endHour * 60 * 60 * 1000);
+
+  if (now.getTime() < windowStart.getTime()) {
+    return { within: false, windowStart, windowEnd, nextStart: windowStart };
+  }
+  if (now.getTime() >= windowEnd.getTime()) {
+    return {
+      within: false,
+      windowStart,
+      windowEnd,
+      nextStart: new Date(windowStart.getTime() + DAY_MS),
+    };
+  }
+  return { within: true, windowStart, windowEnd, nextStart: now };
+}

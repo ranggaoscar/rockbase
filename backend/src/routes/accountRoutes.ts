@@ -17,6 +17,7 @@ import {
   selectVerificationCandidates,
 } from '../services/AccountOnboardingService';
 import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
+import { resolveProxyAssignment, ProxyValidationError } from '../services/ProxyAssignmentService';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -314,7 +315,7 @@ router.post('/:id/check-session', automationGuard, async (req: AuthRequest, res:
 });
 
 router.post('/', async (req: AuthRequest, res: Response) => {
-  const { username, password, platform, email, proxy, brandTag, notes } = req.body;
+  const { username, password, platform, email, proxy, proxyId, brandTag, notes } = req.body;
 
   try {
     const normalized = normalizeAccountInput({ username, platform });
@@ -338,13 +339,19 @@ router.post('/', async (req: AuthRequest, res: Response) => {
     if (brandTag) data.brandTag = brandTag;
     if (notes) data.notes = notes;
 
-    // Parse proxy string "host:port:user:pass" and store as notes for now
-    if (proxy) data.notes = `${notes ? notes + '\n' : ''}proxy:${proxy}`;
+    // A proxy is an account requirement, not a note. resolveProxyAssignment
+    // parses/reuses/creates the Proxy row so BrowserManager actually uses it.
+    const proxyAssignment = await resolveProxyAssignment(prisma as any, { proxyId, proxy });
+    if (proxyAssignment.proxyId !== undefined) data.proxyId = proxyAssignment.proxyId;
 
     const account = await prisma.socialAccount.create({ data, select: accountPublicSelect as any });
     res.status(201).json({ account: accountPublicPayload(account as any) });
   } catch (err: any) {
     console.error('Create account error:', err);
+    if (err instanceof ProxyValidationError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
@@ -374,8 +381,18 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
       if (req.body.username !== undefined) data.username = normalized.username;
       if (req.body.platform !== undefined) data.platform = normalized.platform;
     }
-    for (const field of ['email', 'proxyId', 'brandTag', 'notes', 'autoReplyEnabled', 'autoDmEnabled', 'replyTemplate', 'dmTemplate'] as const) {
+    for (const field of ['email', 'brandTag', 'notes', 'autoReplyEnabled', 'autoDmEnabled', 'replyTemplate', 'dmTemplate'] as const) {
       if (req.body[field] !== undefined) data[field] = req.body[field];
+    }
+
+    // Proxy changes go through the resolver: host:port[:user:pass] creates or
+    // reuses a Proxy row, proxyId validates, null detaches.
+    if (req.body.proxyId !== undefined || req.body.proxy !== undefined) {
+      const assignment = await resolveProxyAssignment(prisma as any, {
+        proxyId: req.body.proxyId,
+        proxy: req.body.proxy,
+      });
+      if (assignment.proxyId !== undefined) data.proxyId = assignment.proxyId;
     }
 
     if (password) {
@@ -386,6 +403,10 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
     res.json({ account: accountPublicPayload(account as any) });
   } catch (err: any) {
     console.error('Update account error:', err);
+    if (err instanceof ProxyValidationError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
@@ -444,7 +465,7 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
       results.push(row);
 
       try {
-        const { username, email, password, platform, brandTag } = row;
+        const { username, email, password, platform, brandTag, proxy, proxyId } = row;
         
         if (!username || !platform) {
           errors.push(`Row ${rowNumber}: Username and Platform are required`);
@@ -457,6 +478,11 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
         }
 
         const normalized = normalizeAccountInput({ username, platform });
+        // Optional proxy column: "host:port" or "host:port:user:pass".
+        const proxyAssignment = await resolveProxyAssignment(prisma as any, {
+          proxyId: proxyId || undefined,
+          proxy: proxy || undefined,
+        });
 
         await prisma.socialAccount.create({
           data: {
@@ -469,6 +495,7 @@ router.post('/import', upload.single('file'), async (req: AuthRequest, res: Resp
             warmingDay: 0,
             warmingStartDate: new Date(),
             workspaceId: 'workspace-default',
+            ...(proxyAssignment.proxyId !== undefined ? { proxyId: proxyAssignment.proxyId } : {}),
           }
         });
         successCount++;
