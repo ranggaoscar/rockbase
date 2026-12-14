@@ -117,8 +117,16 @@ export class InstagramAndroidWorker {
         await this.finish(jobId, 'NEEDS_ATTENTION', 'IDENTITY_UNKNOWN', 'Active Instagram account could not be determined from the UI; operator review required', null, evidence);
         return { status: 'NEEDS_ATTENTION', reason: 'Active Instagram account could not be determined; operator review required' };
       }
-      const detected = detectedRaw.replace(/^@/, '');
+      let detected = detectedRaw.replace(/^@/, '');
       const expected = (account.androidVerifiedUsername || account.username || '').replace(/^@/, '');
+      // A phone slot can hold several accounts: switch to the job's account through Instagram's own
+      // account switcher, then read the identity again. Only an exact title match counts.
+      if (normalized(detected) !== normalized(expected) && this.adapter.switchAccount) {
+        const switched = await this.adapter.switchAccount(expected).catch(() => false);
+        const reread = switched ? await this.adapter.readActiveUsername() : null;
+        if (reread) detected = reread.replace(/^@/, '');
+        this.activity(account.workspaceId, account.id, jobId, 'switch-account', switched ? 'completed' : 'not-found', { from: detectedRaw, to: expected, now: detected });
+      }
       if (normalized(detected) !== normalized(expected)) {
         const error = new InstagramIdentityMismatchError(detected, expected);
         await this.prisma.socialAccount.update({ where: { id: account.id },

@@ -35,9 +35,17 @@ export interface InventoryAccount {
 }
 export interface InventorySlot { userId: number; label: string; accounts: InventoryAccount[] }
 
+let sharedScanService: AccountScanService | null = null;
+
 export const slotLabel = (userId: number) => (userId === 0 ? 'Utama' : userId === 999 ? 'Dual app' : `User ${userId}`);
 
 export class AccountScanService {
+  /** Shared instance: scan progress lives in memory, so every route must use the same service. */
+  static shared(prisma: PrismaClient): AccountScanService {
+    if (!sharedScanService) sharedScanService = new AccountScanService(prisma);
+    return sharedScanService;
+  }
+
   private progress = new Map<string, ScanProgress>();
   constructor(private readonly prisma: PrismaClient, private readonly leases = new AndroidDeviceLeaseService(prisma)) {}
 

@@ -16,7 +16,7 @@ export const androidIdleGraceMinutes = () => {
 export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FAILED' | 'AMBIGUOUS' | 'NEEDS_ATTENTION' | 'READY_FOR_REAL_POST'; reason?: string; result?: Record<string, unknown> };
 
 export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; }
-export type InstagramRunnerFactory = (serial: string) => InstagramRunner;
+export type InstagramRunnerFactory = (serial: string, androidUserId?: number) => InstagramRunner;
 
 /**
  * Read-only confirmation that a prepared Share screen still exists on the device. Implementations
@@ -35,7 +35,7 @@ export class AndroidScheduler {
   private readonly preparedStates: AndroidPreparedStateService;
   constructor(private readonly prisma: PrismaClient, private readonly devices: DeviceController = androidDevices,
     private readonly runtime: Runtime = androidRuntime, leases?: AndroidDeviceLeaseService,
-    private readonly instagramFactory: InstagramRunnerFactory = (serial) => new InstagramAndroidWorker(prisma, new AdbInstagramUiAdapter(serial), serial),
+    private readonly instagramFactory: InstagramRunnerFactory = (serial, androidUserId = 0) => new InstagramAndroidWorker(prisma, new AdbInstagramUiAdapter(serial, undefined, androidUserId), serial),
     preparedStates?: AndroidPreparedStateService,
     // Optional DI: pass null to disable on-device validation (e.g. hermetic tests).
     private readonly preparedValidatorFactory: PreparedValidatorFactory | null = (serial) => new AdbInstagramUiAdapter(serial)) {
@@ -146,7 +146,7 @@ export class AndroidScheduler {
       if (job.type === 'ANDROID_IMAGE_POST') {
         // The Instagram worker owns its statuses (READY_TO_PUBLISH / PUBLISHING / final) and the
         // Share boundary; the scheduler only guarantees exclusive lease + a claimed BUSY device.
-        const outcome = await this.instagramFactory(serial).run(jobId);
+        const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0).run(jobId);
         prepared = outcome.status === 'READY_FOR_REAL_POST';
         this.activity(jobId, account.workspaceId, account.id, 'image-post', outcome.status.toLowerCase(), { reason: outcome.reason ?? null });
         return { status: outcome.status, reason: outcome.reason, result: outcome.result };

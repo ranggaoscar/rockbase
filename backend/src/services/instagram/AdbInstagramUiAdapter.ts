@@ -130,13 +130,16 @@ export interface InstagramUiTransport {
   tap(x: number, y: number): Promise<void>;
   sendText(value: string): Promise<void>;
   pressBack(): Promise<void>;
+  /** Optional: scroll gesture (used to page through the account switcher). */
+  swipe?(x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void>;
   /** Minutes-since-epoch of a file's modification time on the device, or null when unreadable. */
   fileTimestampMinutes(remotePath: string): Promise<number | null>;
   screenshot(): Promise<Buffer>;
 }
 
 class AdbInstagramUiTransport implements InstagramUiTransport {
-  constructor(private readonly serial: string) {}
+  /** userId = Android user hosting the app slot (0 main, 999 MIUI dual app). */
+  constructor(private readonly serial: string, private readonly userId = 0) {}
 
   private async run(args: string[], timeout = 20000): Promise<string> {
     const { stdout } = await runFile(sdkAdb(), ['-s', this.serial, ...args], { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
@@ -145,7 +148,7 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
 
   async launchInstagram(): Promise<void> {
     // launchApp throws when the official app is not installed or does not start.
-    await androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE);
+    await androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, this.userId);
   }
 
   async focusedPackage(): Promise<string | null> {
@@ -175,6 +178,10 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
     await this.run(['shell', 'input', 'keyevent', 'KEYCODE_BACK']);
   }
 
+  async swipe(x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void> {
+    await this.run(['shell', 'input', 'swipe', ...[x1, y1, x2, y2, durationMs].map((v) => String(Math.round(v)))]);
+  }
+
   async fileTimestampMinutes(remotePath: string): Promise<number | null> {
     const listing = await this.run(['shell', 'ls', '-l', remotePath]).catch(() => '');
     return parseLsMinutes(listing);
@@ -198,9 +205,46 @@ interface NodeQuery { resourceId?: string; contentDesc?: string; text?: string }
 export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private readonly transport: InstagramUiTransport;
 
-  constructor(private readonly serial: string, transport?: InstagramUiTransport) {
+  constructor(private readonly serial: string, transport?: InstagramUiTransport, userId = 0) {
     if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial');
-    this.transport = transport ?? new AdbInstagramUiTransport(serial);
+    this.transport = transport ?? new AdbInstagramUiTransport(serial, userId);
+  }
+
+  /**
+   * Make `username` the active Instagram account of this app slot, through the account switcher on
+   * the own profile (observed on Instagram 458). Taps only the row whose username is an exact match
+   * and confirms the switch by reading the profile title again. Returns false when the account is not
+   * in this slot's switcher, so the caller fails closed.
+   */
+  async switchAccount(username: string): Promise<boolean> {
+    const target = username.replace(/^@/, '').toLowerCase();
+    let nodes = await this.transport.dumpHierarchy();
+    if (!this.isProfileScreen(nodes)) {
+      await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
+      nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
+    }
+    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
+    if (!title) throw new InstagramScreenExpectationError('Profile username title not found');
+    if ((title.text || '').trim().toLowerCase() === target) return true;
+    await this.tapNode(title, 'open account switcher');
+    for (let page = 0; page < 12; page++) {
+      await delay(1200);
+      const sheet = await this.transport.dumpHierarchy();
+      const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
+      if (classifyScreen(sheet) !== 'SWITCHER') throw new InstagramScreenExpectationError('Account switcher did not open');
+      const row = sheet.filter((n) => n.clickable && n.bounds.y2 > n.bounds.y1)
+        .find((n) => (n.contentDesc || n.text).split(',')[0].trim().toLowerCase() === target);
+      if (row) {
+        await this.tapNode(row, `switch to @${target}`);
+        const after = await this.waitForScreen((n) => this.isProfileScreen(n)
+          && (this.find(n, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text || '').trim().toLowerCase() === target, `switch to @${target} did not complete`);
+        return Boolean(after);
+      }
+      if (parseSwitcher(sheet).reachedEnd) break;
+      await this.transport.swipe?.(540, 1900, 540, 1000, 600);
+    }
+    await this.transport.pressBack();
+    return false;
   }
 
   /** Dump the current Android UI hierarchy through uiautomator (app-agnostic, used by inspection). */

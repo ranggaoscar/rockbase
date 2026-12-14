@@ -7,13 +7,15 @@ import { androidRuntime } from '../services/AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService';
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
 import { AccountScanService } from '../services/AccountScanService';
+import { AccountMappingService } from '../services/AccountMappingService';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
 const router = Router();
 const prisma = new PrismaClient();
 const leases = new AndroidDeviceLeaseService(prisma);
 const phones = new PhysicalDeviceService(prisma);
-const scans = new AccountScanService(prisma, leases);
+const scans = AccountScanService.shared(prisma);
+const mapping = new AccountMappingService(prisma);
 router.use((_req, res, next) => {
   if (getRockBaseMode() !== 'local' || process.platform !== 'win32') {
     res.status(501).json({ error: 'Android Farm requires Windows Local Mode' });
@@ -53,6 +55,22 @@ router.get('/:id/accounts', async (req: AuthRequest, res: Response) => {
   try {
     const id = String(req.params.id);
     res.json({ ...(await scans.inventory(id)), scan: scans.status(id) });
+  } catch (error) { failure(res, error); }
+});
+// Map scanned accounts to RockBase: { usernames: [...] } or { all: true }. Unmap returns them to the browser path.
+router.post('/:id/accounts/map', async (req: AuthRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
+    if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`) });
+  } catch (error) { failure(res, error); }
+});
+router.post('/:id/accounts/unmap', async (req: AuthRequest, res: Response) => {
+  try {
+    const usernames = Array.isArray(req.body?.usernames) ? req.body.usernames.slice(0, 200) : [];
+    if (!usernames.length) { res.status(400).json({ error: 'usernames[] required' }); return; }
+    res.json({ outcomes: await mapping.unmap(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`) });
   } catch (error) { failure(res, error); }
 });
 router.get('/mirror/status', (_req, res) => { res.json({ sessions: scrcpyMirror.status() }); });

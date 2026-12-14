@@ -3,7 +3,7 @@ import {
   Activity, BookOpenText, ClipboardCheck, Compass, Gauge, Globe2, Heart, KeyRound, Leaf, ListChecks,
   MonitorSmartphone, Network, Smartphone, PenLine, Radar, SendHorizontal, Settings, Sparkles, Sunrise, Target, Users, Wrench,
 } from 'lucide-react'
-import { PLACE_MATCH, PRIMARY_DESTINATIONS, TOOLS_DESTINATION, placeId, type PlaceId } from '@/lib/productNav'
+import { PHONES_DESTINATION, PLACE_MATCH, PRIMARY_DESTINATIONS, TOOLS_DESTINATION, placeId, type PlaceId } from '@/lib/productNav'
 
 /**
  * Four jobs, then tools. Legacy routes keep working; they are filed under the
@@ -50,6 +50,13 @@ export const places: NavPlace[] = [
   },
 ]
 
+/** Local Mode only: phones plugged into this PC and the social accounts on them. */
+export const phonesPlace: NavPlace = {
+  id: 'phones', label: PHONES_DESTINATION.label, verb: 'Devices', path: PHONES_DESTINATION.path, icon: Smartphone,
+  match: [...PLACE_MATCH.phones], hint: PHONES_DESTINATION.job, availability: 'local',
+  keywords: 'hp phone android instagram scan akun mirror usb device',
+}
+
 export const toolsPlace: NavPlace = {
   id: 'tools', label: TOOLS_DESTINATION.label, verb: 'Connect', path: TOOLS_DESTINATION.path, icon: Wrench,
   match: [...PLACE_MATCH.tools], hint: TOOLS_DESTINATION.job, keywords: 'setup results analytics accounts settings google',
@@ -59,7 +66,6 @@ export const toolsPlace: NavPlace = {
     { label: 'Google', path: '/setup/google', icon: KeyRound, availability: 'local', keywords: 'gsc search console connect oauth' },
     { label: 'Accounts', path: '/accounts', icon: Users },
     { label: 'Sessions', path: '/farm', icon: MonitorSmartphone, keywords: 'farm view session control recovery' },
-    { label: 'HP', path: '/android-farm', icon: Smartphone, availability: 'local', keywords: 'android hp phone device farm mirror' },
     { label: 'Proxies', path: '/proxies', icon: Network },
     { label: 'Warming', path: '/warming', icon: Leaf },
     { label: 'Engagement', path: '/engagement', icon: Heart },
@@ -71,7 +77,7 @@ export const toolsPlace: NavPlace = {
 /** @deprecated Use toolsPlace. Kept so older imports still resolve to the same place. */
 export const setupPlace = toolsPlace
 
-export const allPlaces = [...places, toolsPlace]
+export const allPlaces = [...places, ...(isLocalMode ? [phonesPlace] : []), toolsPlace]
 
 export function placeFor(pathname: string): NavPlace | undefined {
   return allPlaces.find((place) => place.id === placeId(pathname))

@@ -46,6 +46,8 @@ export interface InstagramUiAdapter {
   detectSecurityState(): Promise<InstagramSecurityState>;
   /** The username of the account currently signed in on the device, or null when undetectable. */
   readActiveUsername(): Promise<string | null>;
+  /** Optional (multi-account app slots): make `username` the active account; false when not present. */
+  switchAccount?(username: string): Promise<boolean>;
   openCreatePost(): Promise<void>;
   /** Select exactly the staged image; refuses anything that is not a single selected image. */
   selectStagedImage(remotePath: string): Promise<InstagramImageSelection>;

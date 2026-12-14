@@ -5,7 +5,7 @@ import BrandMark from './BrandMark'
 import ContextSwitcher from './ContextSwitcher'
 import CommandPalette from './CommandPalette'
 import OpportunityLenses from './OpportunityLenses'
-import { allPlaces, isLocalMode, leafActive, placeFor, places, toolsPlace, type NavPlace } from './nav'
+import { allPlaces, isLocalMode, leafActive, phonesPlace, placeFor, places, toolsPlace, type NavPlace } from './nav'
 import { useAppStore } from '@/store/useAppStore'
 import { cn } from '@/lib/utils'
 
@@ -142,6 +142,7 @@ export default function Layout() {
         </button>
         <nav aria-label="Primary" className="flex-1 space-y-1 overflow-y-auto px-3 pb-3">
           {places.map((place) => <RailPlace key={place.id} place={place} pathname={pathname} />)}
+          {isLocalMode && <RailPlace place={phonesPlace} pathname={pathname} />}
           <div className="my-3 h-px bg-border" />
           <RailPlace place={toolsPlace} pathname={pathname} />
         </nav>

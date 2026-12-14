@@ -11,17 +11,21 @@ export const PRIMARY_DESTINATIONS = [
 
 export const TOOLS_DESTINATION = { id: 'tools', label: 'Tools', path: '/setup', job: 'Connections, results and operations' } as const
 
-export type PlaceId = typeof PRIMARY_DESTINATIONS[number]['id'] | typeof TOOLS_DESTINATION.id
+/** Local Mode device place: plugged-in phones and the social accounts living on them. Not a job. */
+export const PHONES_DESTINATION = { id: 'phones', label: 'HP', path: '/android-farm', job: 'Colok HP, scan dan petakan akun' } as const
+
+export type PlaceId = typeof PRIMARY_DESTINATIONS[number]['id'] | typeof TOOLS_DESTINATION.id | typeof PHONES_DESTINATION.id
 
 export const PLACE_MATCH: Record<PlaceId, readonly string[]> = {
   home: ['/'],
   opportunities: ['/opportunities', '/trends', '/seo'],
   create: ['/studio', '/ai-writer'],
   publish: ['/publish', '/compose', '/campaigns', '/queue', '/activity'],
-  tools: ['/setup', '/results', '/analytics', '/accounts', '/farm', '/android-farm', '/proxies', '/warming', '/engagement', '/validation', '/settings'],
+  phones: ['/android-farm'],
+  tools: ['/setup', '/results', '/analytics', '/accounts', '/farm', '/proxies', '/warming', '/engagement', '/validation', '/settings'],
 }
 
-const ORDER: PlaceId[] = ['opportunities', 'create', 'publish', 'tools']
+const ORDER: PlaceId[] = ['opportunities', 'create', 'publish', 'phones', 'tools']
 
 export function placeId(pathname: string): PlaceId {
   if (pathname === '/' || pathname === '') return 'home'

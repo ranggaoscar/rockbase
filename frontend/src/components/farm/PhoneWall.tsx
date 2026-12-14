@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowLeft, Check, Circle, Home, Loader2, Plug, RefreshCw, ScanSearch, Signal, Usb, Wifi, X } from 'lucide-react'
+import { ArrowLeft, Check, Circle, Home, Link2, Loader2, Plug, RefreshCw, ScanSearch, Signal, Usb, Wifi, X } from 'lucide-react'
 import api from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import PhoneMirror from '@/components/farm/PhoneMirror'
@@ -54,16 +54,18 @@ function Handset({ children, glow }: { children: React.ReactNode; glow?: boolean
   </div>
 }
 
-function AccountRow({ a }: { a: InvAccount }) {
+function AccountRow({ a, deviceId, onMap, busy }: { a: InvAccount; deviceId: string; onMap: (u: string) => void; busy: boolean }) {
   const rb = a.rockbase
+  const here = rb?.engine === 'android' && rb.homeDeviceId === deviceId
   return <li className={cn('flex items-center gap-2.5 py-1.5', a.missing && 'opacity-45')}>
     <span className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold uppercase',
       a.active ? 'bg-patina/20 text-patina ring-1 ring-patina/50' : 'bg-white/[.06] text-muted-foreground')}>{a.username.slice(0, 1)}</span>
     <span className="min-w-0 flex-1 truncate text-sm">@{a.username}{a.active && <span className="ml-1.5 hidden text-xs text-patina sm:inline">aktif di layar</span>}</span>
     {a.missing ? <span className="text-xs text-muted-foreground">tidak terlihat lagi</span>
-      : rb ? <span className="inline-flex items-center gap-1 text-xs text-muted-foreground" title={`RockBase: ${rb.engine}, ${rb.health}`}>
-          <Check className="h-3.5 w-3.5 text-patina" />{rb.engine === 'android' ? 'di HP ini' : <>di RockBase<span className="hidden sm:inline"> · browser</span></>}</span>
-      : <span className="rounded-full bg-amber-400/10 px-2 py-0.5 text-xs text-amber-300">baru</span>}
+      : here ? <span className="inline-flex items-center gap-1 text-xs text-patina" title={`Terhubung: agent memakai HP ini untuk akun ini · ${rb?.health}`}><Check className="h-3.5 w-3.5" />terhubung</span>
+      : <button type="button" disabled={busy} onClick={() => onMap(a.username)} title={rb ? 'Sekarang diposting lewat browser. Pindahkan ke HP ini.' : 'Belum ada di RockBase. Tambahkan dan posting lewat HP ini.'}
+          className={cn('rounded-full px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50', rb ? 'border border-border text-muted-foreground hover:border-patina/60 hover:text-foreground' : 'bg-amber-400/10 text-amber-300 hover:bg-amber-400/20')}>
+          {rb ? 'Hubungkan' : 'Baru · hubungkan'}</button>}
   </li>
 }
 
@@ -76,6 +78,20 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
   const running = inv?.scan?.state === 'running'
   useEffect(() => { void load(); const t = window.setInterval(load, running ? 1200 : 6000); return () => window.clearInterval(t) }, [load, running])
 
+  const [mapping, setMapping] = useState(false)
+  const [mapMsg, setMapMsg] = useState('')
+  async function map(usernames: string[] | 'all') {
+    setMapping(true); setMapMsg(''); setErr('')
+    try {
+      const { data } = await api.post<{ outcomes: { username: string; result: string; reason?: string }[] }>(`/android/devices/${device.id}/accounts/map`, usernames === 'all' ? { all: true } : { usernames })
+      const ok = data.outcomes.filter((o) => o.result === 'mapped' || o.result === 'created').length
+      const skipped = data.outcomes.filter((o) => o.result === 'skipped')
+      setMapMsg(`${ok} akun terhubung ke ${device.name}${skipped.length ? `. ${skipped.length} dilewati: ${skipped.map((s) => `@${s.username} (${s.reason})`).join('; ')}` : ''}`)
+      await load()
+    } catch (e: any) { setErr(e.response?.data?.error || e.message) }
+    finally { setMapping(false) }
+  }
+
   async function scan() {
     setErr('')
     try { await api.post(`/android/devices/${device.id}/scan-accounts`); await load() }
@@ -87,7 +103,10 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
   const igSlots = (info?.users ?? []).filter((u) => u.instagramInstalled)
   const scanned = new Map((inv?.slots ?? []).map((s) => [s.userId, s]))
   const slotIds = [...new Set([...igSlots.map((s) => s.userId), ...scanned.keys()])].sort((a, b) => a - b)
-  const newCount = (inv?.slots ?? []).flatMap((s) => s.accounts).filter((a) => !a.missing && !a.rockbase).length
+  const present = (inv?.slots ?? []).flatMap((s) => s.accounts).filter((a) => !a.missing)
+  const newCount = present.filter((a) => !a.rockbase).length
+  const readyCount = present.filter((a) => a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id).length
+  const unmappedCount = present.length - readyCount
 
   return <article className="grid grid-cols-[96px_1fr] gap-x-4 gap-y-5 rounded-[28px] border border-border bg-card/60 p-4 sm:grid-cols-[minmax(0,240px)_1fr] sm:gap-x-6 sm:p-6">
     {/* The handset on its dock */}
@@ -126,14 +145,19 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
           <p className="font-display text-4xl font-semibold tabular-nums leading-none">{inv?.lastScanAt || inv?.total ? inv.total : '—'}
             <span className="ml-2 align-middle font-sans text-base font-normal text-muted-foreground">akun Instagram</span></p>
           <p className="mt-1.5 text-sm text-muted-foreground">
-            {inv?.lastScanAt ? <>{inv.inRockBase} sudah ada di RockBase{newCount ? `, ${newCount} baru` : ''} · discan {sejak(inv.lastScanAt)}</> : 'Belum pernah discan'}
+            {inv?.lastScanAt ? <><span className="text-patina">{readyCount} terhubung ke HP ini</span>{unmappedCount ? ` · ${unmappedCount} belum dipetakan${newCount ? ` (${newCount} baru)` : ''}` : ''} · discan {sejak(inv.lastScanAt)}</> : 'Belum pernah discan'}
           </p>
         </div>
-        <Button onClick={scan} disabled={offline || running || act.tone === 'agent'} className="gap-2">
+        <div className="flex flex-wrap gap-2">
+        {unmappedCount > 0 && !running && <Button onClick={() => map('all')} disabled={mapping || offline} className="gap-2">
+          {mapping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}Hubungkan {unmappedCount} akun ke HP ini</Button>}
+        <Button onClick={scan} variant={unmappedCount > 0 ? 'outline' : 'default'} disabled={offline || running || act.tone === 'agent'} className="gap-2">
           {running ? <Loader2 className="h-4 w-4 animate-spin" /> : inv?.lastScanAt ? <RefreshCw className="h-4 w-4" /> : <ScanSearch className="h-4 w-4" />}
           {running ? 'Sedang scan…' : inv?.lastScanAt ? 'Scan ulang' : 'Scan akun di HP ini'}
         </Button>
+        </div>
       </div>
+      {mapMsg && <p className="mt-3 rounded-lg border border-patina/30 bg-patina/10 p-2.5 text-sm">{mapMsg}</p>}
       {(err || inv?.scan?.state === 'failed') && <p role="alert" className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-sm text-red-300">{err || inv?.scan?.error}</p>}
     </div>
 
@@ -147,7 +171,7 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
               <span className="font-semibold">{slotName(userId, info?.users.find((u) => u.userId === userId)?.name)}</span>
               <span className="text-muted-foreground">{s ? `${present.length} akun` : 'Instagram terpasang'}</span>
             </h4>
-            {s ? <ul className="mt-1 max-h-72 overflow-y-auto pr-1">{s.accounts.map((a) => <AccountRow key={a.username} a={a} />)}</ul>
+            {s ? <ul className="mt-1 max-h-72 overflow-y-auto pr-1">{s.accounts.map((a) => <AccountRow key={a.username} a={a} deviceId={device.id} busy={mapping} onMap={(u) => map([u])} />)}</ul>
               : <p className="py-3 text-sm text-muted-foreground">Scan untuk melihat akun di slot ini.</p>}
           </section>
         })}
