@@ -45,6 +45,12 @@ model SocialAccount {
   workspaceId            String
   platform               String
   username               String
+  executionEngine        String               @default("chromium")
+  homeDeviceId           String?
+  androidHealth          String               @default("HEALTHY")
+  androidHealthReason    String?
+  androidLastVerifiedAt DateTime?
+  androidVerifiedUsername String?
   accountPassword        String?
   email                  String?
   status                 String               @default("warming_up")
@@ -68,7 +74,78 @@ model SocialAccount {
   analytics              Analytics[]
   proxy                  Proxy?               @relation(fields: [proxyId], references: [id])
   workspace              Workspace            @relation(fields: [workspaceId], references: [id])
+  homeDevice             AndroidDevice?       @relation(fields: [homeDeviceId], references: [id], onDelete: SetNull)
   warmingLogs            WarmingLog[]
+  androidJobs            AndroidJob[]
+
+  @@index([homeDeviceId])
+}
+
+model AndroidDevice {
+  id                String          @id @default(uuid())
+  name              String          @unique
+  avdName           String          @unique
+  adbSerial         String?
+  status            String          @default("OFFLINE")
+  ramMb             Int             @default(2048)
+  cpuCores          Int             @default(2)
+  enabled           Boolean         @default(true)
+  lastBootAt        DateTime?
+  lastHealthcheckAt DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  accounts          SocialAccount[]
+  jobs              AndroidJob[]
+  leaseOwner        String?
+  leaseJobId        String?
+  leaseExpiresAt    DateTime?
+  leaseHeartbeatAt  DateTime?
+  idleSince         DateTime?
+  lastBootDurationMs Int?
+  lastError         String?
+  lastShutdownReason String?
+  // RockDroid device identity (Phase 3E). Nullable and additive: pre-existing rows stay unenrolled
+  // until their first authorized boot pins the host identity (AVD ini/dir/userdata/system image) and
+  // a persistent marker UUID; afterwards a missing or different marker is ATTENTION, never a re-pin.
+  avdIniPath         String?
+  avdAbsolutePath    String?
+  userdataPath       String?
+  systemImage        String?
+  persistentMarker   String?   @unique
+  identityEnrolledAt DateTime?
+  identityVerifiedAt DateTime?
+  identityError      String?
+
+  @@index([status, idleSince])
+  @@index([leaseExpiresAt])
+}
+
+model AndroidJob {
+  id           String        @id @default(uuid())
+  accountId    String
+  deviceId     String
+  type         String        @default("ANDROID_SMOKE")
+  status       String        @default("QUEUED")
+  reason       String?
+  result       Json?
+  idempotencyKey String?      @unique
+  mediaPath    String?
+  mediaSha256  String?
+  caption      String?
+  approvedAt   DateTime?
+  publishBoundaryAt DateTime?
+  verificationResult String?
+  evidencePath String?
+  attempts     Int           @default(0)
+  createdAt    DateTime      @default(now())
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  updatedAt    DateTime      @updatedAt
+  account      SocialAccount @relation(fields: [accountId], references: [id])
+  device       AndroidDevice @relation(fields: [deviceId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([deviceId, status, createdAt])
 }
 
 model AccountGroup {

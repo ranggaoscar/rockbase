@@ -20,6 +20,7 @@ import SetupHub, { GoogleSetup } from '@/pages/SetupHub'
 
 // Existing tools, filed under the place they belong to
 import FarmView from '@/pages/FarmView'
+import AndroidFarm from '@/pages/AndroidFarm'
 import Accounts from '@/pages/Accounts'
 import Compose from '@/pages/Compose'
 import AIWriter from '@/pages/AIWriter'
@@ -85,6 +86,7 @@ const router = createBrowserRouter(createRoutesFromElements(
         <Route path="setup/google" element={guard(<GoogleSetup />)} />
         <Route path="accounts" element={guard(<Accounts />)} />
         <Route path="farm" element={guard(<FarmView />)} />
+        <Route path="android-farm" element={guard(<AndroidFarm />)} />
         <Route path="engagement" element={guard(<Engagement />)} />
         <Route path="warming" element={guard(<WarmingManager />)} />
         <Route path="proxies" element={guard(<ProxyManager />)} />

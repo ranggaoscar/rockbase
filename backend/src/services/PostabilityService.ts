@@ -46,6 +46,7 @@ export async function filterPostableAccounts(
       id: true,
       username: true,
       platform: true,
+      executionEngine: true,
       sessionHealth: true,
       sessionHealthReason: true,
       sessionHealthCheckedAt: true,
@@ -57,6 +58,19 @@ export async function filterPostableAccounts(
 
   for (const accountId of uniqueIds) {
     const account = byId.get(accountId);
+
+    if (account?.executionEngine === 'android') {
+      // Android accounts publish through the Android device queue, never the Chromium worker.
+      skippedAccounts.push({
+        accountId,
+        username: account.username || accountId,
+        platform: account.platform,
+        health: 'N/A',
+        reason: 'Android account: publish through the Android device queue',
+        checkedAt: null,
+      });
+      continue;
+    }
 
     if (account && !isAutomatedPlatform(account.platform)) {
       skippedAccounts.push({

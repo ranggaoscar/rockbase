@@ -18,7 +18,7 @@ export const PLACE_MATCH: Record<PlaceId, readonly string[]> = {
   opportunities: ['/opportunities', '/trends', '/seo'],
   create: ['/studio', '/ai-writer'],
   publish: ['/publish', '/compose', '/campaigns', '/queue', '/activity'],
-  tools: ['/setup', '/results', '/analytics', '/accounts', '/farm', '/proxies', '/warming', '/engagement', '/validation', '/settings'],
+  tools: ['/setup', '/results', '/analytics', '/accounts', '/farm', '/android-farm', '/proxies', '/warming', '/engagement', '/validation', '/settings'],
 }
 
 const ORDER: PlaceId[] = ['opportunities', 'create', 'publish', 'tools']

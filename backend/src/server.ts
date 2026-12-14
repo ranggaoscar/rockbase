@@ -108,6 +108,9 @@ import activityRoutes from './routes/activityRoutes';
 import rockSocialRoutes from './routes/rockSocialRoutes';
 import hermesShadowCampaignRoutes from './routes/hermesShadowCampaignRoutes';
 import hermesAgentRoutes from './routes/hermesAgentRoutes';
+import androidDeviceRoutes from './routes/androidDeviceRoutes';
+import androidJobRoutes from './routes/androidJobRoutes';
+import androidImageDraftRoutes from './routes/androidImageDraftRoutes';
 app.get('/livez', (_req, res) => {
   res.status(200).json({ status: 'live' });
 });
@@ -162,6 +165,9 @@ app.use('/api/account-groups', accountGroupRoutes);
 app.use('/api/activity', activityRoutes);
 app.use('/api/rock-social', rockSocialRoutes);
 app.use('/api/system', systemRoutes); // Improvement #9 — log access
+app.use('/api/android/devices', androidDeviceRoutes);
+app.use('/api/android/jobs', androidJobRoutes);
+app.use('/api/android/image-drafts', androidImageDraftRoutes);
 
 // Health check
 app.get('/api/health', async (req, res) => {
@@ -237,6 +243,10 @@ try {
   console.warn(`[Server] ${(error as Error).message} Defaulting to in-process workers; set RUN_WORKERS_SEPARATELY=false or true in backend/.env.`);
 }
 const workerStartupPlan = getWorkerStartupPlan(isAutomationEnabled(), workerMode);
+if (runtimeMode === 'local' && workerMode === 'internal') {
+  // Android smoke jobs are infrastructure checks, not social automation.
+  require('./queue/androidDeviceWorker').startAndroidQueueWorker();
+}
 console.log(`[Server] Worker mode: ${workerMode}`);
 if (workerStartupPlan === 'disabled') {
   console.log('[Server] Automation disabled; workers will not start.');
@@ -432,6 +442,10 @@ function gracefulShutdown(signal: string) {
   scheduledPostConsumerService.stop();
   sessionHealthScheduler.stop();
   stopSeoWorker();
+  if (runtimeMode === 'local' && workerMode === 'internal') {
+    void require('./queue/androidDeviceWorker').closeAndroidQueueWorker().catch((error: unknown) =>
+      logger.error('Android worker shutdown failed', { error: String(error) }));
+  }
 
   // Close socket.io
   server.close(() => {
