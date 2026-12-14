@@ -15,6 +15,7 @@ import { competitorApi } from '@/lib/competitors'
 import { useAppStore } from '@/store/useAppStore'
 import { cn } from '@/lib/utils'
 import type { StoneLayer } from '@/components/growth/StoneMonolith'
+import PhoneDock from '@/components/farm/PhoneDock'
 
 const StoneMonolith = lazy(() => import('@/components/growth/StoneMonolith'))
 interface SourceRead { name: string; status: SourceStatus; detail: string }
@@ -138,6 +139,8 @@ export default function Today() {
       </div>
       <div className="hidden lg:block" aria-hidden><Suspense fallback={<div className="h-44" />}><StoneMonolith className="h-44" layers={layers} active={activeStage} onActive={setActiveStage} onSelect={i => navigate(['/opportunities', '/seo', '/studio?new=1', '/publish', '/results'][i])} /></Suspense></div>
     </section>
+
+    {isLocalMode && <PhoneDock />}
 
     <section aria-label="Start a job" className="grid gap-3 lg:grid-cols-3">
       {jobs.map((job) => {

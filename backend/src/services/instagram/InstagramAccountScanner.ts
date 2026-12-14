@@ -1,0 +1,175 @@
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { androidAdbPath } from '../AndroidIdentityService';
+import { androidRuntime } from '../AndroidRuntimeService';
+import { isAdbSerial } from '../androidSerial';
+import { parseUiXml, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
+
+/**
+ * Read-only inventory of the Instagram accounts logged in on one Android user (app slot).
+ *
+ * Opens Instagram for that Android user, goes to the own-profile tab, opens the account switcher
+ * sheet (tap on the username title) and reads every username in it, scrolling to the end. It never
+ * taps an account row, so the active account never changes. Observed on Instagram 458.0.0.58.163
+ * (Indonesian UI) on a Redmi Note 9 Pro for user 0 and the MIUI XSpace clone (user 999).
+ */
+
+const ID = (name: string) => `com.instagram.android:id/${name}`;
+const USERNAME_RE = /^[A-Za-z0-9._]{1,30}$/;
+/** Rows that end the switcher list (Indonesian + English UI). */
+const SHEET_END = /^(Buka Pusat Akun|Tambahkan WhatsApp|Tambahkan akun|Add account|Go to Accounts Center|Logo Meta|Meta logo)/i;
+const SHEET_CLOSE = /^(Tutup|Close)$/i;
+/** Dismiss buttons of Instagram's own promo dialogs ("Selesaikan penyiapan akun Anda" → "Lain kali"). */
+const LATER = /^(Lain kali|Nanti saja|Bukan sekarang|Not now|Later)$/i;
+
+export type ScanScreen = 'OWN_PROFILE' | 'SWITCHER' | 'PROMO' | 'MAIN' | 'DETAIL' | 'LOGIN' | 'UNKNOWN';
+
+export function classifyScreen(nodes: UiNode[]): ScanScreen {
+  const has = (id: string) => nodes.some((n) => n.resourceId === ID(id));
+  const label = (n: UiNode) => n.text || n.contentDesc;
+  if (nodes.some((n) => SHEET_CLOSE.test(label(n))) && nodes.some((n) => SHEET_END.test(label(n)) || n.resourceId === 'recycler_view_container_id' || /recycler_view_container_id$/.test(n.resourceId))) return 'SWITCHER';
+  if (has('igds_promo_dialog_headline') || nodes.some((n) => n.clickable && LATER.test(label(n)))) return 'PROMO';
+  if (has('action_bar_title') && (has('profile_action_bar') || nodes.some((n) => /^(Edit profil|Edit profile)$/i.test(label(n))))) return 'OWN_PROFILE';
+  if (has('profile_tab')) return 'MAIN';
+  if (has('action_bar_button_back')) return 'DETAIL';
+  if (nodes.some((n) => /^(Masuk|Log in|Log In)$/i.test(label(n))) && nodes.some((n) => /(Kata sandi|Password)/i.test(label(n)))) return 'LOGIN';
+  return 'UNKNOWN';
+}
+
+/** Usernames visible in the switcher sheet, top to bottom, and whether the end of the list is visible. */
+export function parseSwitcher(nodes: UiNode[]): { usernames: string[]; reachedEnd: boolean } {
+  const usernames: string[] = [];
+  let reachedEnd = false;
+  const rows = nodes.filter((n) => n.clickable && n.bounds.y2 > n.bounds.y1).sort((a, b) => a.bounds.y1 - b.bounds.y1);
+  for (const row of rows) {
+    const label = (row.contentDesc || row.text).trim();
+    if (!label || SHEET_CLOSE.test(label)) continue;
+    if (SHEET_END.test(label)) { reachedEnd = true; continue; }
+    // "bambangpacul2025, 1 Komentar dan 13 lainnya" → "bambangpacul2025"; active account row is the bare name.
+    const candidate = label.split(',')[0].trim();
+    if (USERNAME_RE.test(candidate) && !usernames.includes(candidate)) usernames.push(candidate);
+  }
+  if (nodes.some((n) => SHEET_END.test((n.contentDesc || n.text).trim()) && n.bounds.y2 > n.bounds.y1)) reachedEnd = true;
+  return { usernames, reachedEnd };
+}
+
+export interface SlotScanResult {
+  userId: number;
+  ok: boolean;
+  activeUsername: string | null;
+  usernames: string[];
+  reason: string | null;
+  steps: string[];
+}
+
+export interface ScanTransport {
+  launch(userId: number): Promise<void>;
+  focusedUser(): Promise<number | null>;
+  dump(): Promise<UiNode[]>;
+  tap(x: number, y: number): Promise<void>;
+  swipeUp(): Promise<void>;
+  back(): Promise<void>;
+}
+
+const runFile = promisify(execFile);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export class AdbScanTransport implements ScanTransport {
+  constructor(private readonly serial: string) { if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial'); }
+  private async adb(args: string[], timeout = 20000) {
+    const { stdout } = await runFile(androidAdbPath(), ['-s', this.serial, ...args], { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    return String(stdout);
+  }
+  launch(userId: number) { return androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, userId); }
+  async focusedUser() {
+    const out = await this.adb(['shell', 'dumpsys', 'window']).catch(() => '');
+    const m = /mCurrentFocus=Window\{[^}]*?\s+u(\d+)\s+([\w.]+)\//.exec(out);
+    return m && m[2] === INSTAGRAM_PACKAGE ? Number(m[1]) : null;
+  }
+  async dump() {
+    const remote = '/sdcard/rockbase-scan-dump.xml';
+    await this.adb(['shell', 'uiautomator', 'dump', remote]);
+    const xml = await this.adb(['shell', 'cat', remote]);
+    await this.adb(['shell', 'rm', '-f', remote]).catch(() => undefined);
+    return parseUiXml(xml);
+  }
+  async tap(x: number, y: number) { await this.adb(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]); }
+  async swipeUp() { await this.adb(['shell', 'input', 'swipe', '540', '1900', '540', '1000', '600']); }
+  async back() { await this.adb(['shell', 'input', 'keyevent', 'KEYCODE_BACK']); }
+}
+
+export class InstagramAccountScanner {
+  constructor(private readonly transport: ScanTransport, private readonly pauseMs = 1500,
+    private readonly onStep: (step: string) => void = () => undefined) {}
+
+  async scanSlot(userId: number): Promise<SlotScanResult> {
+    const steps: string[] = [];
+    const step = (s: string) => { steps.push(s); this.onStep(s); };
+    const fail = (reason: string): SlotScanResult => ({ userId, ok: false, activeUsername: null, usernames: [], reason, steps });
+    step(`Buka Instagram (${userId === 0 ? 'utama' : `user ${userId}`})`);
+    await this.transport.launch(userId);
+    await sleep(this.pauseMs * 3);
+    const focused = await this.transport.focusedUser();
+    if (focused !== userId) return fail(`Instagram user ${userId} did not come to the foreground (focus: ${focused ?? 'other app'})`);
+
+    // Navigate to the own profile. Bounded: never more than 8 screens, never taps unknown things.
+    let nodes: UiNode[] = [];
+    let screen: ScanScreen = 'UNKNOWN';
+    for (let attempt = 0; attempt < 8; attempt++) {
+      nodes = await this.transport.dump();
+      screen = classifyScreen(nodes);
+      if (screen === 'OWN_PROFILE') break;
+      if (screen === 'LOGIN') return fail('Instagram shows a login screen in this slot');
+      if (screen === 'SWITCHER') { step('Tutup daftar akun yang masih terbuka'); await this.transport.back(); }
+      else if (screen === 'PROMO') {
+        const later = nodes.find((n) => n.clickable && LATER.test(n.text || n.contentDesc))
+          || nodes.find((n) => n.resourceId === ID('igds_headline_secondary_action_text_button'));
+        if (!later) return fail('Instagram dialog without a dismiss button');
+        step('Tutup popup Instagram (Lain kali)'); await this.transport.tap(later.center.x, later.center.y);
+      } else if (screen === 'MAIN') {
+        const profile = nodes.find((n) => n.resourceId === ID('profile_tab'))!;
+        step('Buka tab profil'); await this.transport.tap(profile.center.x, Math.min(profile.center.y, profile.bounds.y2 - 4));
+      } else if (screen === 'DETAIL') {
+        const back = nodes.find((n) => n.resourceId === ID('action_bar_button_back'))!;
+        step('Kembali dari halaman detail'); await this.transport.tap(back.center.x, back.center.y);
+      } else return fail('Unrecognised Instagram screen; review the phone');
+      await sleep(this.pauseMs);
+    }
+    if (screen !== 'OWN_PROFILE') return fail('Could not reach the own profile within 8 steps');
+
+    const title = nodes.find((n) => n.resourceId === ID('action_bar_title'));
+    const active = title && USERNAME_RE.test(title.text.trim()) ? title.text.trim() : null;
+    if (!title || !active) return fail('Profile username title not readable');
+    step(`Akun aktif: @${active}`);
+
+    step('Buka daftar akun');
+    await this.transport.tap(title.center.x, title.center.y);
+    await sleep(this.pauseMs * 1.5);
+    const found: string[] = [];
+    let reachedEnd = false;
+    for (let page = 0; page < 12 && !reachedEnd; page++) {
+      const sheet = await this.transport.dump();
+      if (classifyScreen(sheet) !== 'SWITCHER') {
+        if (page === 0) return { userId, ok: true, activeUsername: active, usernames: [active], reason: 'No account switcher: single account in this slot', steps };
+        break;
+      }
+      const parsed = parseSwitcher(sheet);
+      const before = found.length;
+      for (const name of parsed.usernames) if (!found.includes(name)) found.push(name);
+      reachedEnd = parsed.reachedEnd;
+      if (reachedEnd || (page > 0 && found.length === before)) break;
+      step(`Gulir daftar (${found.length} akun)`);
+      await this.transport.swipeUp();
+      await sleep(this.pauseMs);
+    }
+    step(`Tutup daftar akun (${found.length} akun)`);
+    // Leave the phone as found: close the sheet and confirm it is gone (one retry, never more).
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.transport.back();
+      await sleep(this.pauseMs);
+      if (classifyScreen(await this.transport.dump()) !== 'SWITCHER') break;
+    }
+    if (!found.includes(active)) found.unshift(active);
+    return { userId, ok: true, activeUsername: active, usernames: found, reason: reachedEnd ? null : 'End of the account list was not confirmed', steps };
+  }
+}

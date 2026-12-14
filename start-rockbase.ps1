@@ -64,6 +64,7 @@ if (PortOpen 3010) {
   Push-Location "$root/backend"
   if (-not (Test-Path 'node_modules/.prisma/client/query_engine-windows.dll.node')) { npx prisma generate }
   npx prisma migrate deploy
+  if ($LASTEXITCODE -ne 0) { throw 'Prisma migration failed.' }
   npx playwright install chromium
   Pop-Location
   Pass 'Browser runtime'

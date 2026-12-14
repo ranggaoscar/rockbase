@@ -305,3 +305,28 @@ curl -s -X POST http://127.0.0.1:3010/internal/hermes/posts \
   -d '{"accountIds":["<id1>","<id2>"],"caption":"…","hashtags":["marmer"],
        "mediaUrl":"/uploads/1730000000000-abc123.mp4"}'
 ```
+
+## Phones (physical Android, Windows Local Mode)
+
+Same bearer token. Phones are plugged into the RockBase PC over USB and registered on the HP page.
+All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/internal/hermes/phones` | Phones, status, `busy`, accounts seen by the last scan, accounts mapped to each phone (`slot`: Utama / Dual app) and `publishApproved`. |
+| GET | `/internal/hermes/phones/:id/accounts` | Scan inventory per app slot: `rockbase` match (engine/health) or new, `missing` when no longer seen. Includes live `scan` progress. |
+| POST | `/internal/hermes/phones/:id/scan` | Start a read-only account scan (202). Poll `/accounts` until `scan.state` is `done` or `failed`. Never switches the active account. |
+| POST | `/internal/hermes/phones/:id/map` | `{ "usernames": [...] }` or `{ "all": true }`. Existing accounts move to the phone (browser cookies kept), unknown ones are created. Each outcome is `mapped`, `created`, `already` or `skipped` with a reason. |
+| POST | `/internal/hermes/phone-posts` | `{ accountId, caption, media: "/uploads/<file>.png|jpg", idempotencyKey }` → 202 with the Android job. Same key + same payload returns the same job. |
+| GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, ...). |
+
+Behaviour an agent can rely on:
+
+- A phone post runs only under the phone's device lease, so it never overlaps a scan, another job or
+  operator control. The worker opens the account's app slot, switches to the account through
+  Instagram's account switcher, and continues only when the profile title matches exactly.
+- With `ANDROID_PUBLISH_APPROVED` unset the job stops at `READY_FOR_REAL_POST` (post built, Share not
+  pressed). With it set, Share is pressed at most once per job; a lost confirmation ends `AMBIGUOUS`
+  and is never retried automatically.
+- Chromium accounts keep using `POST /internal/hermes/posts`; phone accounts are skipped there with
+  the reason `Android account: publish through the Android device queue`.

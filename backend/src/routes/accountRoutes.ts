@@ -18,10 +18,29 @@ import {
 } from '../services/AccountOnboardingService';
 import { createVerificationBatch, redisBatchStore } from '../services/VerificationBatchService';
 import { resolveProxyAssignment, ProxyValidationError } from '../services/ProxyAssignmentService';
+import { getRockBaseMode } from '../middleware/runtimeMode';
+import { browserManager } from '../services/BrowserManager';
+import { androidRuntime } from '../services/AndroidRuntimeService';
+import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService';
+import { AdbInstagramUiAdapter } from '../services/instagram/AdbInstagramUiAdapter';
+import {
+  InstagramScreenExpectationError, InstagramSecurityError, InstagramUiNotInspectedError,
+} from '../services/instagram/InstagramUiAdapter';
 
 const router = Router();
 const prisma = new PrismaClient();
 const upload = multer({ dest: 'uploads/' });
+async function validateEngine(engine: unknown, deviceId: unknown, platform: string) {
+  if (engine === 'chromium' && !deviceId) return { executionEngine: 'chromium', homeDeviceId: null };
+  if (engine !== 'android') throw new Error('Invalid execution engine or home device');
+  if (getRockBaseMode() !== 'local' || process.platform !== 'win32' || platform !== 'Instagram') {
+    throw new Error('Android accounts require Instagram on Windows Local Mode');
+  }
+  if (typeof deviceId !== 'string' || !deviceId || !(await prisma.androidDevice.findUnique({ where: { id: deviceId, enabled: true } }))) {
+    throw new Error('Android accounts require a registered enabled home device');
+  }
+  return { executionEngine: 'android', homeDeviceId: deviceId };
+}
 const MAX_BULK_SESSION_CHECK = Math.max(1, Number(process.env.MAX_BULK_SESSION_CHECK || 3));
 
 // All account routes require authentication
@@ -315,10 +334,11 @@ router.post('/:id/check-session', automationGuard, async (req: AuthRequest, res:
 });
 
 router.post('/', async (req: AuthRequest, res: Response) => {
-  const { username, password, platform, email, proxy, proxyId, brandTag, notes } = req.body;
+  const { username, password, platform, email, proxy, proxyId, brandTag, notes, executionEngine, homeDeviceId } = req.body;
 
   try {
     const normalized = normalizeAccountInput({ username, platform });
+    if (executionEngine === 'android' && password) { res.status(400).json({ error: 'Android login is manual; do not submit or store an Instagram password' }); return; }
     // Encrypt account password if provided
     let encryptedPassword: string | undefined;
     if (password) {
@@ -333,6 +353,11 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       warmingStartDate: new Date(),
       workspaceId: 'workspace-default',
     };
+    if (executionEngine !== undefined || homeDeviceId !== undefined) Object.assign(data, await validateEngine(executionEngine ?? 'chromium', homeDeviceId, normalized.platform));
+    if (data.executionEngine === 'android') {
+      data.androidHealth = 'NEEDS_ATTENTION';
+      data.androidHealthReason = 'Manual Instagram login and identity verification required';
+    }
 
     if (encryptedPassword) data.accountPassword = encryptedPassword;
     if (email) data.email = email;
@@ -352,7 +377,7 @@ router.post('/', async (req: AuthRequest, res: Response) => {
       res.status(400).json({ error: err.message });
       return;
     }
-    if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
+    if (/Username is required|Username is too long|Unsupported platform|execution engine|Android accounts/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
     }
@@ -384,6 +409,37 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
     for (const field of ['email', 'brandTag', 'notes', 'autoReplyEnabled', 'autoDmEnabled', 'replyTemplate', 'dmTemplate'] as const) {
       if (req.body[field] !== undefined) data[field] = req.body[field];
     }
+    if (req.body.executionEngine !== undefined || req.body.homeDeviceId !== undefined || req.body.platform !== undefined) {
+      const current = await prisma.socialAccount.findUnique({ where: { id }, select: { executionEngine: true, homeDeviceId: true, platform: true } });
+      if (!current) { res.status(404).json({ error: 'Account not found' }); return; }
+      Object.assign(data, await validateEngine(req.body.executionEngine ?? current.executionEngine,
+        req.body.homeDeviceId !== undefined ? req.body.homeDeviceId : (req.body.executionEngine === 'chromium' ? null : current.homeDeviceId),
+        data.platform ?? current.platform));
+      if (data.executionEngine !== current.executionEngine || data.homeDeviceId !== current.homeDeviceId) {
+        if (req.user?.role !== 'Admin') { res.status(403).json({ error: 'Admin required to change execution assignment' }); return; }
+        if (browserManager.hasContext(id)) { res.status(409).json({ error: 'Close the active browser session before switching engine or device; saved cookies are preserved' }); return; }
+        const pending = await prisma.androidJob.count({ where: { accountId: id, status: { in: ['QUEUED', 'RUNNING'] } } });
+        if (pending) { res.status(409).json({ error: 'Account has pending Android jobs; wait for them before changing device' }); return; }
+        if (data.executionEngine === 'android') {
+          data.androidHealth = 'NEEDS_ATTENTION';
+          data.androidHealthReason = 'Verify Instagram identity on this home device';
+          data.androidVerifiedUsername = null;
+          data.androidLastVerifiedAt = null;
+        }
+      }
+    }
+    if (req.body.androidHealth !== undefined) {
+      if (req.user?.role !== 'Admin') { res.status(403).json({ error: 'Admin required to change Android health' }); return; }
+      if (!['HEALTHY', 'NEEDS_ATTENTION', 'DISABLED'].includes(req.body.androidHealth)) {
+        res.status(400).json({ error: 'Invalid Android health state' }); return;
+      }
+      if (req.body.androidHealth === 'HEALTHY') {
+        const verified = await prisma.socialAccount.findUnique({ where: { id }, select: { androidLastVerifiedAt: true } });
+        if (!verified?.androidLastVerifiedAt || data.androidLastVerifiedAt === null) { res.status(409).json({ error: 'Verify Instagram identity on the home device first' }); return; }
+      }
+      data.androidHealth = req.body.androidHealth;
+      data.androidHealthReason = req.body.androidHealth === 'HEALTHY' ? null : String(req.body.androidHealthReason || 'Operator review required').slice(0, 500);
+    }
 
     // Proxy changes go through the resolver: host:port[:user:pass] creates or
     // reuses a Proxy row, proxyId validates, null detaches.
@@ -395,7 +451,20 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
       if (assignment.proxyId !== undefined) data.proxyId = assignment.proxyId;
     }
 
+    if (data.username) {
+      const current = await prisma.socialAccount.findUnique({ where: { id }, select: { username: true, executionEngine: true } });
+      if (current?.executionEngine === 'android' && current.username.toLowerCase() !== data.username.toLowerCase()) {
+        if (await prisma.androidJob.count({ where: { accountId: id, status: { in: ['QUEUED', 'RUNNING'] } } })) { res.status(409).json({ error: 'Pending Android jobs must finish before changing username' }); return; }
+        data.androidHealth = 'NEEDS_ATTENTION';
+        data.androidHealthReason = 'Username changed; verify Instagram identity again';
+        data.androidLastVerifiedAt = null;
+        data.androidVerifiedUsername = null;
+      }
+    }
     if (password) {
+      if (data.executionEngine === 'android' || (await prisma.socialAccount.findUnique({ where: { id }, select: { executionEngine: true } }))?.executionEngine === 'android') {
+        res.status(400).json({ error: 'Android login is manual; do not submit or store an Instagram password' }); return;
+      }
       data.accountPassword = encrypt(String(password));
     }
 
@@ -407,7 +476,7 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
       res.status(400).json({ error: err.message });
       return;
     }
-    if (/Username is required|Username is too long|Unsupported platform/.test(err.message || '')) {
+    if (/Username is required|Username is too long|Unsupported platform|execution engine|Android accounts/.test(err.message || '')) {
       res.status(400).json({ error: err.message });
       return;
     }
@@ -419,10 +488,72 @@ router.patch('/:id', (req: AuthRequest, res: Response, next) => {
 router.delete('/:id', async (req: AuthRequest, res: Response) => {
   const id = String(req.params.id);
   try {
+    if (await prisma.androidJob.count({ where: { accountId: id } })) {
+      res.status(409).json({ error: 'Android job history exists; disable this account instead of deleting its audit trail' });
+      return;
+    }
     await prisma.socialAccount.delete({ where: { id } });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete account' });
+  }
+});
+
+// POST /api/accounts/:id/android/verify-identity — read the signed-in Instagram account from the
+// home device and bind it to this account. Operator-triggered; RockBase never automates login,
+// checkpoints or 2FA. Only a strict username match marks the account HEALTHY.
+router.post('/:id/android/verify-identity', async (req: AuthRequest, res: Response) => {
+  const id = String(req.params.id);
+  try {
+    if (req.user?.role !== 'Admin') { res.status(403).json({ error: 'Admin required to verify Android identity' }); return; }
+    const account = await prisma.socialAccount.findUnique({ where: { id }, include: { homeDevice: true } });
+    if (!account) { res.status(404).json({ error: 'Account not found' }); return; }
+    if (account.platform !== 'Instagram' || account.executionEngine !== 'android' || !account.homeDevice) {
+      res.status(400).json({ error: 'Not an Android Instagram account with a home device' }); return;
+    }
+    const device = account.homeDevice;
+    if (!device.enabled) { res.status(409).json({ error: 'Home device disabled' }); return; }
+    const serial = await androidRuntime.resolveSerial(device.avdName).catch(() => null);
+    if (!serial) { res.status(409).json({ error: 'Start the home device from Android Farm and log in to Instagram first' }); return; }
+    const lease = await new AndroidDeviceLeaseService(prisma).acquire(device.id, `verify:${account.id}`);
+    if (!lease) { res.status(409).json({ error: 'Device is busy (leased by a job); wait for it to finish' }); return; }
+    try {
+      await lease.assertOwner();
+      const adapter = new AdbInstagramUiAdapter(serial);
+      await adapter.ensureInstagramForeground();
+      const state = await adapter.detectSecurityState();
+      if (state !== 'OK') {
+        const evidence = await adapter.captureEvidence(`identity-${state.toLowerCase()}`).catch(() => null);
+        await prisma.socialAccount.update({ where: { id },
+          data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: `Instagram shows ${state}; operator action required` } });
+        res.status(409).json({ error: `Instagram shows ${state}; finish it manually on the device, then verify again`, state, evidence }); return;
+      }
+      const detectedRaw = await adapter.readActiveUsername();
+      if (!detectedRaw) {
+        const evidence = await adapter.captureEvidence('identity-unknown').catch(() => null);
+        res.status(409).json({ error: 'Could not read the signed-in Instagram account from the UI', evidence }); return;
+      }
+      const detected = detectedRaw.replace(/^@/, '');
+      const expected = (account.username || '').replace(/^@/, '');
+      if (detected.toLowerCase() !== expected.toLowerCase()) {
+        await prisma.socialAccount.update({ where: { id },
+          data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: `ACCOUNT_MISMATCH: device shows @${detected}, account expects @${expected}`.slice(0, 500) } });
+        res.status(409).json({ error: `ACCOUNT_MISMATCH: device shows @${detected} but this account expects @${expected}`, detected }); return;
+      }
+      const updated = await prisma.socialAccount.update({ where: { id },
+        data: { androidVerifiedUsername: detected, androidLastVerifiedAt: new Date(), androidHealth: 'HEALTHY', androidHealthReason: null },
+        select: accountPublicSelect as any });
+      res.json({ account: accountPublicPayload(updated as any), detected });
+    } finally {
+      await lease.release().catch(() => undefined);
+    }
+  } catch (err: any) {
+    if (err instanceof InstagramUiNotInspectedError) { res.status(501).json({ error: err.message }); return; }
+    if (err instanceof InstagramSecurityError) { res.status(409).json({ error: err.message, state: err.securityState }); return; }
+    if (err instanceof InstagramScreenExpectationError) { res.status(409).json({ error: err.message }); return; }
+    if (/is not installed/.test(err?.message || '')) { res.status(409).json({ error: err.message }); return; }
+    console.error('Android identity verification error:', err);
+    res.status(500).json({ error: 'Identity verification failed', details: err?.message });
   }
 });
 

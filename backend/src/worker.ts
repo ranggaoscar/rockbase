@@ -32,6 +32,7 @@ require('./queue/scheduledPostConsumer');
 require('./queue/analyticsWorker');
 require('./queue/engagementWorker');
 require('./queue/verificationWorker');
+require('./queue/androidDeviceWorker').startAndroidQueueWorker();
 
 const prisma = new PrismaClient();
 const connection = {

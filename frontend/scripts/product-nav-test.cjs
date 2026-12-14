@@ -21,6 +21,7 @@ const labels = nav.PRIMARY_DESTINATIONS.map((item) => item.label)
 check(JSON.stringify(labels) === JSON.stringify(['Home', 'Opportunities', 'Create', 'Publish']), 'primary destinations are the four jobs')
 check(!labels.includes('Radar') && !labels.includes('Site & Search') && !labels.includes('Today'), 'engine names are not primary destinations')
 check(nav.TOOLS_DESTINATION.label === 'Tools' && nav.TOOLS_DESTINATION.path === '/setup', 'tools stay out of the primary jobs')
+check(nav.PHONES_DESTINATION.path === '/android-farm' && !labels.includes(nav.PHONES_DESTINATION.label), 'phones are a device place, not a fifth job')
 
 const cases = [
   ['/', 'home'],
@@ -43,6 +44,7 @@ const cases = [
   ['/setup/google', 'tools'],
   ['/accounts', 'tools'],
   ['/farm', 'tools'],
+  ['/android-farm', 'phones'],
   ['/settings', 'tools'],
 ]
 for (const [pathName, id] of cases) check(nav.placeId(pathName) === id, `${pathName} → ${id}`)

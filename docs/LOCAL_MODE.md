@@ -66,6 +66,35 @@ Do not delete or replace `backend/.env` after sessions exist. `ENCRYPTION_KEY` r
 
 The Local Mode launcher starts Redis with `--bind 127.0.0.1` and protected mode enabled. Its Redis persistence stays under `rockbase-data/redis/`, not the repository root.
 
+## Phones (HP) on this PC
+
+Phones are plugged in over USB and appear on Home ("Social media di HP") and on the HP page.
+
+What another PC needs before a phone moves there:
+
+1. Android SDK platform-tools (`adb`) in `%LOCALAPPDATA%\Android\Sdk\platform-tools`, or
+   `ANDROID_SDK_ROOT`/`ANDROID_HOME`, or `adb` on `PATH`.
+2. Internet once: the live screen downloads `scrcpy-server` and checks its SHA-256.
+3. On the phone, the first time it is plugged into that PC: tap **Allow USB debugging** and tick
+   *Always allow from this computer*. On Xiaomi/MIUI keep **USB debugging (Security settings)** on,
+   otherwise taps are refused.
+
+Moving a phone between PCs:
+
+- Each PC keeps its own registry. Registering a phone that already carries a RockBase identity
+  marker ADOPTS it, so the phone keeps working on every PC it was registered on.
+- A phone whose marker changed (factory reset, or an older RockBase overwrote it) is locked as
+  "Perlu dicek"; the HP page offers **Sambungkan lagi** after you confirm it is the same phone.
+
+Moving an account between phones: log it in on the other phone, scan that phone, connect it.
+An account that its old phone's last scan no longer shows moves automatically; an account logged
+in on both phones moves only with **Pindah ke sini**.
+
+ADB watchdog: when Windows still lists a phone's ADB interface but ADB lost it for 30 s, RockBase
+restarts the ADB server (up to 3 tries, 60 s cooldown, never while a job holds a phone).
+Disable with `PHONE_ADB_WATCHDOG=false`. Measured on the Redmi rig: phone back in 37-56 s, live
+screen back about 3 s later.
+
 ## Stop
 
 Run:

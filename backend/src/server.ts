@@ -108,6 +108,13 @@ import activityRoutes from './routes/activityRoutes';
 import rockSocialRoutes from './routes/rockSocialRoutes';
 import hermesShadowCampaignRoutes from './routes/hermesShadowCampaignRoutes';
 import hermesAgentRoutes from './routes/hermesAgentRoutes';
+import hermesPhoneRoutes from './routes/hermesPhoneRoutes';
+import androidDeviceRoutes from './routes/androidDeviceRoutes';
+import { registerAndroidMirrorHandlers } from './services/androidMirrorSocket';
+import { PhoneConnectionWatchdog } from './services/PhoneConnectionWatchdog';
+import { scrcpyMirror } from './services/ScrcpyMirrorService';
+import androidJobRoutes from './routes/androidJobRoutes';
+import androidImageDraftRoutes from './routes/androidImageDraftRoutes';
 app.get('/livez', (_req, res) => {
   res.status(200).json({ status: 'live' });
 });
@@ -142,6 +149,7 @@ app.use('/api/auth', authRoutes);
 app.use('/uploads', authenticateToken, express.static(path.join(process.cwd(), 'uploads')));
 app.use('/internal/hermes', hermesShadowCampaignRoutes);
 app.use('/internal/hermes', hermesAgentRoutes);
+app.use('/internal/hermes', hermesPhoneRoutes);
 app.use('/api', noStore, authenticateToken);
 app.use('/api/gsc', gscRoutes);
 app.use('/api/seo', seoRoutes);
@@ -162,6 +170,9 @@ app.use('/api/account-groups', accountGroupRoutes);
 app.use('/api/activity', activityRoutes);
 app.use('/api/rock-social', rockSocialRoutes);
 app.use('/api/system', systemRoutes); // Improvement #9 — log access
+app.use('/api/android/devices', androidDeviceRoutes);
+app.use('/api/android/jobs', androidJobRoutes);
+app.use('/api/android/image-drafts', androidImageDraftRoutes);
 
 // Health check
 app.get('/api/health', async (req, res) => {
@@ -237,6 +248,10 @@ try {
   console.warn(`[Server] ${(error as Error).message} Defaulting to in-process workers; set RUN_WORKERS_SEPARATELY=false or true in backend/.env.`);
 }
 const workerStartupPlan = getWorkerStartupPlan(isAutomationEnabled(), workerMode);
+if (runtimeMode === 'local' && workerMode === 'internal') {
+  // Android smoke jobs are infrastructure checks, not social automation.
+  require('./queue/androidDeviceWorker').startAndroidQueueWorker();
+}
 console.log(`[Server] Worker mode: ${workerMode}`);
 if (workerStartupPlan === 'disabled') {
   console.log('[Server] Automation disabled; workers will not start.');
@@ -309,6 +324,8 @@ if (isAutomationEnabled()) {
 
 io.on('connection', (socket) => {
   console.log('Client connected to WebSocket:', socket.id);
+  // Read-only live video of Android phones/emulators (no input path); Windows Local Mode only.
+  registerAndroidMirrorHandlers(socket, runtimeMode === 'local' && process.platform === 'win32');
 
   const rejectDisabledAutomation = () => {
     if (isAutomationEnabled()) return false;
@@ -392,6 +409,11 @@ const onListening = async () => {
     console.warn('[Server] Queue startup summary unavailable:', error instanceof Error ? error.message : error);
   }
 };
+// Plugged-in phones: recover phones the Windows ADB server lost track of (Local Mode only).
+const phoneWatchdog = runtimeMode === 'local' && process.platform === 'win32' && process.env.PHONE_ADB_WATCHDOG !== 'false'
+  ? new PhoneConnectionWatchdog(new (require('@prisma/client').PrismaClient)()) : null;
+phoneWatchdog?.start();
+
 const startHttpServer = (): void => {
   server.listen({ port: Number(port), host: listenHost }, onListening);
   server.timeout = 300000; // 5 minutes
@@ -432,6 +454,12 @@ function gracefulShutdown(signal: string) {
   scheduledPostConsumerService.stop();
   sessionHealthScheduler.stop();
   stopSeoWorker();
+  scrcpyMirror.stopAll('server shutdown');
+  phoneWatchdog?.stop();
+  if (runtimeMode === 'local' && workerMode === 'internal') {
+    void require('./queue/androidDeviceWorker').closeAndroidQueueWorker().catch((error: unknown) =>
+      logger.error('Android worker shutdown failed', { error: String(error) }));
+  }
 
   // Close socket.io
   server.close(() => {
