@@ -3,6 +3,7 @@ import { androidRuntime } from './AndroidRuntimeService';
 import { AndroidPreparedStateService } from './AndroidPreparedStateService';
 import { androidIdentity, INSTAGRAM_PACKAGE } from './AndroidIdentityService';
 import { logActivity } from './ActivityLogService';
+import { isPhysicalAvdName } from './androidSerial';
 
 const prisma = new PrismaClient();
 // A prepared screen lives only on a booted, READY device; every lifecycle transition below that
@@ -183,6 +184,11 @@ export const androidDevices = {
   },
 
   async start(id: string, ownerId?: string) {
+    {
+      const device = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
+      // A phone cannot be booted from here: "start" means "is it plugged in and is it the same phone?"
+      if (isPhysicalAvdName(device.avdName)) return this.startPhysical(id, ownerId);
+    }
     return exclusive(id, async () => {
       const device = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
       if (!device.enabled) throw new Error('Device is disabled');
@@ -207,10 +213,11 @@ export const androidDevices = {
       bootReservations.add(id);
       let bootAttempted = false;
       try {
-        const running = await androidRuntime.connected();
+        // Emulator boot budget only: plugged-in phones never consume emulator slots.
+        const running = (await androidRuntime.connected()).filter((serial) => /^emulator-\d+$/.test(serial));
         await prisma.$transaction(async (tx) => {
-          const active = await tx.androidDevice.count({ where: { status: { in: ['BOOTING', 'READY', 'BUSY', 'ATTENTION'] } } });
-          const represented = await tx.androidDevice.count({ where: { id: { in: [...bootReservations] }, status: { in: ['BOOTING', 'READY', 'BUSY', 'ATTENTION'] } } });
+          const active = await tx.androidDevice.count({ where: { kind: 'EMULATOR', status: { in: ['BOOTING', 'READY', 'BUSY', 'ATTENTION'] } } });
+          const represented = await tx.androidDevice.count({ where: { kind: 'EMULATOR', id: { in: [...bootReservations] }, status: { in: ['BOOTING', 'READY', 'BUSY', 'ATTENTION'] } } });
           if (Math.max(running.length, active) + bootReservations.size - represented > androidMaxConcurrent()) {
             throw new Error(`Android concurrent limit reached (${androidMaxConcurrent()})`);
           }
@@ -263,11 +270,42 @@ export const androidDevices = {
     });
   },
 
+  /** Physical phone: verify it is plugged in and carries its enrolled marker. Never boots anything. */
+  async startPhysical(id: string, ownerId?: string) {
+    return exclusive(id, async () => {
+      const device = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
+      if (!device.enabled) throw new Error('Device is disabled');
+      if (device.leaseOwner && device.leaseExpiresAt && device.leaseExpiresAt > new Date() && device.leaseOwner !== ownerId) throw new Error('Device is leased by another job');
+      const serial = await androidRuntime.resolveSerial(device.avdName);
+      if (!serial || !await androidRuntime.health(serial)) {
+        await prisma.androidDevice.update({ where: { id }, data: { status: 'OFFLINE', adbSerial: null, lastHealthcheckAt: new Date() } });
+        throw new Error('Phone is not plugged in, not authorized, or not booted');
+      }
+      const decision = await androidIdentity.prepareBoot(device);
+      const guest = decision.ok && decision.marker
+        ? await androidIdentity.verifyGuest(serial, decision.marker, { bootstrap: decision.bootstrap, recovery: decision.recovery })
+        : { ok: false, state: 'UNKNOWN', detail: decision.reason || 'Phone identity is not enrolled' };
+      if (!guest.ok) {
+        const reason = `Phone identity marker ${String(guest.state).toLowerCase()}: ${guest.detail}`;
+        return prisma.androidDevice.update({ where: { id }, data: { status: 'ATTENTION', adbSerial: serial, lastError: reason, identityError: reason, lastHealthcheckAt: new Date() } });
+      }
+      if (decision.bootstrap && decision.marker) await androidIdentity.commitPhysicalEnrollment(prisma, id, decision.marker);
+      return prisma.androidDevice.update({ where: { id }, data: { status: device.status === 'BUSY' ? 'BUSY' : 'READY', adbSerial: serial,
+        lastHealthcheckAt: new Date(), identityVerifiedAt: new Date(), identityError: null,
+        lastError: ['ATTENTION', 'ERROR'].includes(device.status) ? null : device.lastError } });
+    });
+  },
+
   async stop(id: string, ownerId?: string, reason = 'operator') {
     return exclusive(id, async () => {
       const device = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
       if (device.status === 'BUSY') throw new Error('Device is busy; cannot stop an active job');
       if (device.leaseOwner && device.leaseExpiresAt && device.leaseExpiresAt > new Date() && device.leaseOwner !== ownerId) throw new Error('Device is leased by another job');
+      if (isPhysicalAvdName(device.avdName)) {
+        // Phones are never powered off. "Stop" only drops any prepared hold and marks the phone idle.
+        await preparedStates.expireForDevice(id, 'device_shutdown');
+        return prisma.androidDevice.update({ where: { id }, data: { idleSince: null, lastShutdownReason: reason, lastHealthcheckAt: new Date() } });
+      }
       const serial = await androidRuntime.resolveSerial(device.avdName);
       // Shutting the AVD down destroys whatever was on screen: no prepared hold may survive it.
       await preparedStates.expireForDevice(id, 'device_shutdown');

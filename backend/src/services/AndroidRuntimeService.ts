@@ -8,6 +8,19 @@ const runFile = promisify(execFile);
 const executable = (name: string) => process.platform === 'win32' ? `${name}.exe` : name;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+import { isAdbSerial, isEmulatorSerial, physicalSerialOf } from './androidSerial';
+export { PHYSICAL_PREFIX, isAdbSerial, isEmulatorSerial, physicalAvdName, physicalSerialOf } from './androidSerial';
+const assertSerial = (serial: string) => { if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial'); };
+const assertUser = (userId: number) => { if (!Number.isSafeInteger(userId) || userId < 0 || userId > 9999) throw new Error('Invalid Android user id'); };
+
+export interface AttachedDevice {
+  serial: string;
+  state: string;
+  model: string | null;
+  product: string | null;
+  emulator: boolean;
+}
+
 export class AndroidRuntimeService {
   private processes = new Map<string, ChildProcess>();
 
@@ -47,9 +60,26 @@ export class AndroidRuntimeService {
     return output.split(/\r?\n/).slice(1).filter((line) => /\tdevice$/.test(line)).map((line) => line.split('\t')[0]);
   }
 
+  /** Every ADB transport, including unauthorized/offline phones, so the UI can explain them. */
+  async attached(): Promise<AttachedDevice[]> {
+    const output = await this.run('adb', ['devices', '-l']);
+    return output.split(/\r?\n/).slice(1).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const [serial, state] = line.split(/\s+/);
+      const field = (key: string) => (line.match(new RegExp(`\\b${key}:(\\S+)`)) || [])[1] ?? null;
+      return { serial, state, model: field('model'), product: field('product'), emulator: isEmulatorSerial(serial) };
+    }).filter((device) => isAdbSerial(device.serial));
+  }
+
+  async shell(serial: string, args: string[], timeout = 12000): Promise<string> {
+    assertSerial(serial);
+    return this.run('adb', ['-s', serial, 'shell', ...args], timeout);
+  }
+
   async resolveSerial(avdName: string): Promise<string | null> {
+    const physical = physicalSerialOf(avdName);
+    if (physical) return (await this.connected()).includes(physical) ? physical : null;
     for (const serial of await this.connected()) {
-      if (!/^emulator-\d+$/.test(serial)) continue;
+      if (!isEmulatorSerial(serial)) continue;
       try {
         if ((await this.run('adb', ['-s', serial, 'emu', 'avd', 'name']))
           .split(/\r?\n/)[0].trim() === avdName) return serial;
@@ -59,7 +89,7 @@ export class AndroidRuntimeService {
   }
 
   async health(serial: string): Promise<boolean> {
-    if (!/^emulator-\d+$/.test(serial)) throw new Error('Only local emulator serials are supported');
+    assertSerial(serial);
     try {
       const state = await this.run('adb', ['-s', serial, 'get-state']);
       const boot = await this.run('adb', ['-s', serial, 'shell', 'getprop', 'sys.boot_completed']);
@@ -103,7 +133,7 @@ export class AndroidRuntimeService {
   }
 
   async stop(serial: string): Promise<void> {
-    if (!/^emulator-\d+$/.test(serial)) throw new Error('Only local emulator serials can be stopped');
+    if (!isEmulatorSerial(serial)) throw new Error('Only local emulator serials can be stopped; physical phones are never powered off by RockBase');
     // Quick Boot can preserve RAM-only filesystem writes. Commit guest disk writes before exit.
     await this.run('adb', ['-s', serial, 'shell', 'sync'], 30000);
     await this.run('adb', ['-s', serial, 'emu', 'kill']);
@@ -115,14 +145,14 @@ export class AndroidRuntimeService {
   }
 
   async screenshot(serial: string): Promise<Buffer> {
-    if (!/^emulator-\d+$/.test(serial)) throw new Error('Only local emulator serials are supported');
+    assertSerial(serial);
     const { stdout } = await runFile(this.sdkPath('adb'), ['-s', serial, 'exec-out', 'screencap', '-p'],
       { timeout: 15000, encoding: 'buffer', windowsHide: true, maxBuffer: 12 * 1024 * 1024 });
     return stdout as Buffer;
   }
 
   async control(serial: string, command: { action: string; x?: number; y?: number; x2?: number; y2?: number; durationMs?: number; text?: string }): Promise<void> {
-    if (!/^emulator-\d+$/.test(serial)) throw new Error('Only local emulator serials are supported');
+    assertSerial(serial);
     const adb = async (...args: string[]) => { await this.run('adb', ['-s', serial, 'shell', ...args]); };
     if (command.action === 'open-instagram') return this.launchApp(serial, 'com.instagram.android');
     if (command.action === 'back' || command.action === 'home' || command.action === 'wake') {
@@ -135,10 +165,17 @@ export class AndroidRuntimeService {
       await adb('input', 'text', command.text.replace(/ /g, '%s'));
       return;
     }
-    if (command.action === 'tap' || command.action === 'swipe') {
+    if (command.action === 'tap' || command.action === 'swipe' || command.action === 'tap-ratio') {
       const image = await this.screenshot(serial);
       if (image.subarray(1, 4).toString('ascii') !== 'PNG') throw new Error('Cannot determine Android display bounds');
       const width = image.readUInt32BE(16), height = image.readUInt32BE(20);
+      if (command.action === 'tap-ratio') {
+        // Click on a scaled live mirror: x/y are 0..1 of the visible screen.
+        const rx = Number(command.x), ry = Number(command.y);
+        if (!(rx >= 0 && rx < 1 && ry >= 0 && ry < 1)) throw new Error('Tap position is outside Android display');
+        await adb('input', 'tap', String(Math.floor(rx * width)), String(Math.floor(ry * height)));
+        return;
+      }
       const valid = (x: unknown, max: number) => Number.isSafeInteger(x) && (x as number) >= 0 && (x as number) < max;
       if (!valid(command.x, width) || !valid(command.y, height)) throw new Error('Tap position is outside Android display');
       if (command.action === 'tap') { await adb('input', 'tap', String(command.x), String(command.y)); return; }
@@ -149,17 +186,33 @@ export class AndroidRuntimeService {
     throw new Error('Unsupported Android control action');
   }
 
-  async launchApp(serial: string, packageName: string): Promise<void> {
-    if (!/^emulator-\d+$/.test(serial) || !/^[a-zA-Z][a-zA-Z0-9_.]{1,200}$/.test(packageName)) {
-      throw new Error('Invalid emulator serial or package name');
+  async launchApp(serial: string, packageName: string, userId = 0): Promise<void> {
+    if (!isAdbSerial(serial) || !/^[a-zA-Z][a-zA-Z0-9_.]{1,200}$/.test(packageName)) {
+      throw new Error('Invalid ADB serial or package name');
+    }
+    assertUser(userId);
+    if (userId !== 0) {
+      // monkey cannot target another Android user (e.g. MIUI XSpace 999): resolve the launcher activity.
+      if (!await this.packageInstalled(serial, packageName, userId)) throw new Error(`Android app ${packageName} is not installed for Android user ${userId}`);
+      const component = (await this.shell(serial, ['cmd', 'package', 'resolve-activity', '--brief', '--user', String(userId), packageName]))
+        .split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith(`${packageName}/`)).pop();
+      if (!component) throw new Error(`No launcher activity for ${packageName} (user ${userId})`);
+      const out = await this.shell(serial, ['am', 'start', '--user', String(userId), '-n', component], 20000);
+      if (/Error|Exception/.test(out)) throw new Error(`Could not launch ${packageName} for user ${userId}: ${out.slice(0, 200)}`);
+      return;
     }
     if (!await this.packageInstalled(serial, packageName)) throw new Error(`Android app ${packageName} is not installed on this device; install it through the official store with the operator`);
     const result = await this.run('adb', ['-s', serial, 'shell', 'monkey', '-p', packageName, '-c', 'android.intent.category.LAUNCHER', '1']);
     if (!/Events injected:\s*1/.test(result)) throw new Error(`Could not launch ${packageName}; review device screen`);
   }
 
-  async packageInstalled(serial: string, packageName: string): Promise<boolean> {
-    if (!/^emulator-\d+$/.test(serial) || !/^[a-zA-Z][a-zA-Z0-9_.]{1,200}$/.test(packageName)) throw new Error('Invalid emulator serial or package name');
+  async packageInstalled(serial: string, packageName: string, userId?: number): Promise<boolean> {
+    if (!isAdbSerial(serial) || !/^[a-zA-Z][a-zA-Z0-9_.]{1,200}$/.test(packageName)) throw new Error('Invalid ADB serial or package name');
+    if (userId !== undefined) {
+      assertUser(userId);
+      const listed = await this.shell(serial, ['pm', 'list', 'packages', '--user', String(userId), packageName]).catch(() => '');
+      return listed.split(/\r?\n/).some((line) => line.trim() === `package:${packageName}`);
+    }
     try {
       const { stdout } = await runFile(this.sdkPath('adb'), ['-s', serial, 'shell', 'pm', 'path', packageName], { timeout: 12000, windowsHide: true });
       return String(stdout).includes('package:');

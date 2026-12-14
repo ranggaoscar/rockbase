@@ -17,6 +17,8 @@
     "test:android-instagram": "ts-node --files src/scripts/android-instagram-worker-test.ts",
     "test:android-instagram-prep": "ts-node --files src/scripts/android-instagram-preparation-test.ts",
     "test:android-identity": "ts-node --files src/scripts/android-identity-guard-test.ts",
+    "test:android-physical": "ts-node --transpile-only src/scripts/android-physical-test.ts",
+    "android:mirror-probe": "ts-node --transpile-only src/scripts/android-mirror-probe.ts",
     "migrate-safe": "ts-node src/scripts/backup-now.ts && npx prisma migrate dev",
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:hermes-agent": "ts-node --transpile-only src/scripts/hermes-agent-api-test.ts",

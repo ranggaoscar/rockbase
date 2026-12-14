@@ -25,6 +25,7 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { PrismaClient } from '@prisma/client';
 import { logActivity } from './ActivityLogService';
+import { isAdbSerial, isPhysicalAvdName } from './androidSerial';
 
 const runFile = promisify(execFile);
 const executable = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name);
@@ -38,7 +39,7 @@ export const INSTAGRAM_PACKAGE = 'com.instagram.android';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AVD_NAME_RE = /^[\w.-]{1,80}$/;
-const SERIAL_RE = /^emulator-\d+$/;
+const SERIAL_RE = { test: (serial: string) => isAdbSerial(serial) };
 
 /** Absolute, forward-slash form of a real host path — the shape that is pinned in the registry. */
 const posix = (value: string) => path.resolve(value).replace(/\\/g, '/');
@@ -210,6 +211,14 @@ export function verifyRegistry(device: RegistryIdentityFields, resolved: AvdIden
   return { state: 'VERIFIED', ok: true, detail: `AVD identity matches ${resolved.pin.avdAbsolutePath}`, mismatches: [] };
 }
 
+/** Physical phones: marker-only registry identity (no AVD files on the host). */
+function physicalVerdict(device: RegistryIdentityFields): RegistryIdentityVerdict {
+  const marker = String(device.persistentMarker ?? '').trim();
+  if (!marker) return { state: 'NOT_ENROLLED', ok: true, detail: 'Phone has no enrolled identity yet', mismatches: [] };
+  if (!UUID_RE.test(marker)) return { state: 'INCOMPLETE', ok: false, detail: 'Phone identity marker is not a valid UUID', mismatches: ['persistentMarker'] };
+  return { state: 'VERIFIED', ok: true, detail: 'Physical phone (identity = guest marker)', mismatches: [] };
+}
+
 /** Everything this service needs from a booted device. Injected so tests never touch real ADB. */
 export interface AndroidIdentityTransport {
   /** Marker contents, or null when the file does not exist. Throws on a real transport failure. */
@@ -233,7 +242,7 @@ export class AdbIdentityTransport implements AndroidIdentityTransport {
     private readonly run: AdbRunner = defaultAdbRunner(env)) {}
 
   private async adb(serial: string, args: string[], timeout = 15000): Promise<string> {
-    if (!SERIAL_RE.test(serial)) throw new Error('Only local emulator serials are supported');
+    if (!SERIAL_RE.test(serial)) throw new Error('Invalid ADB device serial');
     return this.run(serial, args, timeout);
   }
 
@@ -388,6 +397,7 @@ export class AndroidIdentityService {
    * check can turn it into ATTENTION rather than an ERROR.
    */
   check(device: IdentityDeviceRow): RegistryIdentityVerdict {
+    if (isPhysicalAvdName(device.avdName)) return physicalVerdict(device);
     let resolved: AvdIdentity;
     try {
       resolved = this.resolve(device.avdName);
@@ -407,6 +417,14 @@ export class AndroidIdentityService {
    *   - enrolled and drifted → refuse the boot (ATTENTION), never a re-pin, never a new identity.
    */
   prepareBoot(device: IdentityDeviceRow): BootIdentityDecision {
+    if (isPhysicalAvdName(device.avdName)) {
+      // A phone has no host-side image to pin: its identity is the guest marker alone.
+      const verdict = physicalVerdict(device);
+      if (verdict.state === 'NOT_ENROLLED') return { ok: true, reason: null, identity: null, verdict, bootstrap: true, recovery: false, marker: randomUUID() };
+      if (!verdict.ok) return { ok: false, reason: verdict.detail, identity: null, bootstrap: false, recovery: false, marker: null, verdict };
+      return { ok: true, reason: null, identity: null, verdict, bootstrap: false, recovery: !device.identityVerifiedAt,
+        marker: String(device.persistentMarker ?? '').trim() };
+    }
     let identity: AvdIdentity;
     try {
       identity = this.resolve(device.avdName);
@@ -437,6 +455,16 @@ export class AndroidIdentityService {
    * Persist the host pin and the marker. Called ONLY after the AVD booted and the guest proved the
    * marker read back, so the registry can never hold an identity the device does not have.
    */
+  /** Physical phones: the marker IS the identity (written + proven on the phone before this call). */
+  async commitPhysicalEnrollment(prisma: PrismaClient, deviceId: string, marker: string): Promise<void> {
+    if (!UUID_RE.test(marker)) throw new Error('Refusing to enroll a device with a non-UUID marker');
+    await prisma.androidDevice.update({ where: { id: deviceId }, data: {
+      persistentMarker: marker, identityEnrolledAt: new Date(), identityVerifiedAt: new Date(), identityError: null } });
+    logActivity({ type: 'android', entityType: 'android_device', entityId: deviceId,
+      action: 'identity-enrolled', status: 'updated', message: 'Physical phone identity marker written and proven',
+      metadata: { marker, kind: 'PHYSICAL' } });
+  }
+
   async commitEnrollment(prisma: PrismaClient, deviceId: string, identity: AvdIdentity, marker: string): Promise<void> {
     if (!UUID_RE.test(marker)) throw new Error('Refusing to enroll a device with a non-UUID marker');
     await prisma.androidDevice.update({ where: { id: deviceId }, data: {

@@ -51,6 +51,8 @@ model SocialAccount {
   androidHealthReason    String?
   androidLastVerifiedAt DateTime?
   androidVerifiedUsername String?
+  // Android user hosting this account's Instagram app on its home device (0 = main, 999 = MIUI XSpace clone).
+  androidUserId          Int?
   accountPassword        String?
   email                  String?
   status                 String               @default("warming_up")
@@ -115,6 +117,11 @@ model AndroidDevice {
   identityEnrolledAt DateTime?
   identityVerifiedAt DateTime?
   identityError      String?
+  // Physical phones (USB ADB). EMULATOR rows keep the AVD lifecycle; PHYSICAL rows are never booted
+  // or killed by RockBase: they are READY while plugged in and authorized, OFFLINE otherwise.
+  kind               String    @default("EMULATOR")
+  hardwareSerial     String?   @unique
+  model              String?
 
   @@index([status, idleSince])
   @@index([leaseExpiresAt])

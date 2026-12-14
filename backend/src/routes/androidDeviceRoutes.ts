@@ -5,10 +5,13 @@ import { getRockBaseMode } from '../middleware/runtimeMode';
 import { androidDevices, androidMaxConcurrent } from '../services/AndroidDeviceService';
 import { androidRuntime } from '../services/AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService';
+import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
+import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
 const router = Router();
 const prisma = new PrismaClient();
 const leases = new AndroidDeviceLeaseService(prisma);
+const phones = new PhysicalDeviceService(prisma);
 router.use((_req, res, next) => {
   if (getRockBaseMode() !== 'local' || process.platform !== 'win32') {
     res.status(501).json({ error: 'Android Farm requires Windows Local Mode' });
@@ -33,12 +36,22 @@ router.get('/tooling', async (_req, res) => {
   const avds = tooling.emulator ? await androidRuntime.listAvds().catch(() => []) : [];
   res.json({ ...tooling, avds, maxConcurrent: androidMaxConcurrent() });
 });
+// Physical phones on USB: discovery is read-only; registration writes the identity marker on the phone.
+router.get('/physical/discover', async (_req, res) => {
+  try { res.json({ phones: await phones.discover() }); } catch (error) { failure(res, error); }
+});
+router.post('/physical', async (req: AuthRequest, res: Response) => {
+  try { res.status(201).json({ device: await phones.register(req.body || {}) }); } catch (error) { failure(res, error); }
+});
+router.get('/mirror/status', (_req, res) => { res.json({ sessions: scrcpyMirror.status() }); });
+
 router.get('/', async (_req, res) => {
   try {
     const devices = await androidDevices.list();
     const queued = await prisma.androidJob.groupBy({ by: ['deviceId'], where: { status: 'QUEUED' }, _count: { id: true } });
     const counts = new Map(queued.map(item => [item.deviceId, item._count.id]));
-    const running = await androidRuntime.connected().catch(() => null);
+    // Emulator boot budget only; plugged-in phones are listed separately and never use these slots.
+    const running = await androidRuntime.connected().then((serials) => serials.filter((s) => /^emulator-\d+$/.test(s))).catch(() => null);
     res.json({ devices: devices.map(device => ({ ...device, queueCount: counts.get(device.id) || 0,
       lease: device.leaseOwner ? { ownerId: device.leaseOwner, jobId: device.leaseJobId, expiresAt: device.leaseExpiresAt } : null })),
       running: running?.length ?? null, maxConcurrent: androidMaxConcurrent() });

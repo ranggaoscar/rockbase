@@ -3,6 +3,7 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { isAdbSerial } from './androidSerial';
 
 const runFile = promisify(execFile);
 const mediaRoot = path.resolve(process.cwd(), 'uploads');
@@ -19,7 +20,7 @@ export class AndroidMediaService {
   }
 
   private validate(serial: string, jobId: string) {
-    if (!/^emulator-\d+$/.test(serial) || !/^[a-f0-9]{8}-[a-f0-9-]{27,}$/.test(jobId)) throw new Error('Invalid emulator serial or Android job ID');
+    if (!isAdbSerial(serial) || !/^[a-f0-9]{8}-[a-f0-9-]{27,}$/.test(jobId)) throw new Error('Invalid emulator serial or Android job ID');
   }
 
   async stage(serial: string, jobId: string, mediaPath: string) {

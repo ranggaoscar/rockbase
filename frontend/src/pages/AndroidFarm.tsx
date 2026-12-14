@@ -6,12 +6,15 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { timeAgo } from '@/lib/utils'
 import AndroidControlPanel from '@/components/farm/AndroidControlPanel'
+import PhoneWall from '@/components/farm/PhoneWall'
 
 interface Lease { ownerId: string; jobId: string; expiresAt: string }
 interface Device {
   id: string
   name: string
   avdName: string
+  kind?: string
+  model?: string | null
   adbSerial: string | null
   status: string
   ramMb: number
@@ -88,7 +91,7 @@ export default function AndroidFarm() {
       setError('')
     } catch (err: any) { setError(err.response?.data?.error || err.message) }
   }, [])
-  useEffect(() => { void reload() }, [reload])
+  useEffect(() => { void reload(); const timer = window.setInterval(reload, 5000); return () => window.clearInterval(timer) }, [reload])
 
   // Open the control panel when a device id arrives via the `device` query param.
   useEffect(() => {
@@ -131,8 +134,8 @@ export default function AndroidFarm() {
   return <div className="space-y-6">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h1 className="text-xl font-bold">Android Farm</h1>
-        <p className="text-sm text-muted-foreground">Persistent local AVDs · device control only</p>
+        <h1 className="text-xl font-bold">Phones</h1>
+        <p className="text-sm text-muted-foreground">HP fisik lewat USB dan emulator lokal</p>
       </div>
       <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
         <span className="rounded border border-border px-2 py-1">Running <span className="font-mono font-semibold text-foreground">{runningCount}</span> / {limit ?? '—'}</span>
@@ -141,6 +144,8 @@ export default function AndroidFarm() {
       </div>
     </div>
     {error && <p role="alert" className="rounded border border-red-500/40 p-3 text-sm text-red-400">{error}</p>}
+    <PhoneWall devices={devices} onChanged={reload} />
+    <h2 className="pt-2 text-lg font-semibold">Emulator</h2>
     {tooling && <p className="text-sm text-muted-foreground">ADB: {tooling.adb ? 'available' : 'missing'} · Emulator: {tooling.emulator ? 'available' : 'missing'}{tooling.error && ` · ${tooling.error}`}</p>}
     <div className="flex flex-wrap items-end gap-3 rounded-lg border border-border p-4">
       <label className="text-sm">Device name<input aria-label="Device name" className="mt-1 block rounded border border-border bg-background p-2" value={name} onChange={e => setName(e.target.value)} placeholder="RockDroid-01" /></label>
@@ -148,8 +153,8 @@ export default function AndroidFarm() {
       <Button disabled={!name.trim() || !avdName || busy !== null} onClick={register}>Register</Button>
       <Button variant="outline" onClick={reload}>Refresh</Button>
     </div>
-    {!devices.length && <p className="text-sm text-muted-foreground">No registered devices. Install an Android Virtual Device in Android Studio first.</p>}
-    <div className="grid gap-4 md:grid-cols-2">{devices.map(device => {
+    {!devices.some(d => d.kind !== 'PHYSICAL') && <p className="text-sm text-muted-foreground">No registered emulators. Install an Android Virtual Device in Android Studio first.</p>}
+    <div className="grid gap-4 md:grid-cols-2">{devices.filter(d => d.kind !== 'PHYSICAL').map(device => {
       const lease = device.lease ?? null
       const queueCount = device.queueCount ?? 0
       return <div key={device.id} className="rounded-lg border border-border p-4 space-y-3">

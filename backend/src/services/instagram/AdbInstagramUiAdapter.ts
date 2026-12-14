@@ -8,6 +8,7 @@ import {
   InstagramPublishVerification, InstagramScreenExpectationError, InstagramSecurityState,
   InstagramUiAdapter, InstagramUiNotInspectedError,
 } from './InstagramUiAdapter';
+import { isAdbSerial } from '../androidSerial';
 
 const runFile = promisify(execFile);
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -198,7 +199,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private readonly transport: InstagramUiTransport;
 
   constructor(private readonly serial: string, transport?: InstagramUiTransport) {
-    if (!/^emulator-\d+$/.test(serial)) throw new Error('Only local emulator serials are supported');
+    if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial');
     this.transport = transport ?? new AdbInstagramUiTransport(serial);
   }
 

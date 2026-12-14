@@ -109,6 +109,8 @@ import rockSocialRoutes from './routes/rockSocialRoutes';
 import hermesShadowCampaignRoutes from './routes/hermesShadowCampaignRoutes';
 import hermesAgentRoutes from './routes/hermesAgentRoutes';
 import androidDeviceRoutes from './routes/androidDeviceRoutes';
+import { registerAndroidMirrorHandlers } from './services/androidMirrorSocket';
+import { scrcpyMirror } from './services/ScrcpyMirrorService';
 import androidJobRoutes from './routes/androidJobRoutes';
 import androidImageDraftRoutes from './routes/androidImageDraftRoutes';
 app.get('/livez', (_req, res) => {
@@ -319,6 +321,8 @@ if (isAutomationEnabled()) {
 
 io.on('connection', (socket) => {
   console.log('Client connected to WebSocket:', socket.id);
+  // Read-only live video of Android phones/emulators (no input path); Windows Local Mode only.
+  registerAndroidMirrorHandlers(socket, runtimeMode === 'local' && process.platform === 'win32');
 
   const rejectDisabledAutomation = () => {
     if (isAutomationEnabled()) return false;
@@ -442,6 +446,7 @@ function gracefulShutdown(signal: string) {
   scheduledPostConsumerService.stop();
   sessionHealthScheduler.stop();
   stopSeoWorker();
+  scrcpyMirror.stopAll('server shutdown');
   if (runtimeMode === 'local' && workerMode === 'internal') {
     void require('./queue/androidDeviceWorker').closeAndroidQueueWorker().catch((error: unknown) =>
       logger.error('Android worker shutdown failed', { error: String(error) }));
