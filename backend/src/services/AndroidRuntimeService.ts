@@ -51,6 +51,15 @@ export class AndroidRuntimeService {
     return result;
   }
 
+  /** Restart the local ADB server (recovers USB phones the server lost track of). */
+  async restartServer(): Promise<void> {
+    await this.run('adb', ['kill-server']).catch(() => undefined);
+    // Give Windows a moment to release the old server's USB handles; a server that starts while they
+    // are still held can come up without the phone (observed on the Redmi test rig).
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await this.run('adb', ['start-server'], 30000);
+  }
+
   async listAvds(): Promise<string[]> {
     return (await this.run('emulator', ['-list-avds'])).split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
   }

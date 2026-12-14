@@ -15,6 +15,21 @@ let socket: Socket | null = null
 const handlers = new Map<string, Set<Handlers>>()
 const keyOf = (deviceId: string, quality: MirrorQuality) => `${deviceId}|${quality}`
 
+// A stream also ends when the phone drops off USB/ADB for a moment. Keep asking while someone still
+// watches: 3 s, 6 s, 12 s … capped at 30 s. Permission/mode refusals are final.
+const FINAL = /FORBIDDEN|Local Mode|Too many mirrors/
+const retries = new Map<string, { attempt: number; timer: number }>()
+function scheduleRejoin(e: MirrorEnd) {
+  const key = keyOf(e.deviceId, e.quality)
+  if (!handlers.has(key) || FINAL.test(e.reason || '') || retries.get(key)?.timer) return
+  const attempt = (retries.get(key)?.attempt ?? 0) + 1
+  const timer = window.setTimeout(() => {
+    retries.set(key, { attempt, timer: 0 })
+    if (handlers.has(key) && socket?.connected) socket.emit('android_mirror_join', { deviceId: e.deviceId, quality: e.quality })
+  }, Math.min(30000, 3000 * 2 ** (attempt - 1)))
+  retries.set(key, { attempt, timer })
+}
+
 function getSocket(): Socket {
   if (socket) return socket
   const token = localStorage.getItem('sc_token')
@@ -22,9 +37,9 @@ function getSocket(): Socket {
   const dispatch = <K extends keyof Handlers>(kind: K) => (payload: Parameters<Handlers[K]>[0]) => {
     for (const h of handlers.get(keyOf(payload.deviceId, payload.quality)) ?? []) (h[kind] as (p: typeof payload) => void)(payload)
   }
-  socket.on('android_mirror_meta', dispatch('meta'))
+  socket.on('android_mirror_meta', (m: MirrorMeta) => { retries.delete(keyOf(m.deviceId, m.quality)); dispatch('meta')(m) })
   socket.on('android_mirror_packet', dispatch('packet'))
-  socket.on('android_mirror_end', dispatch('end'))
+  socket.on('android_mirror_end', (e: MirrorEnd) => { dispatch('end')(e); scheduleRejoin(e) })
   // Re-join every open mirror after a reconnect (backend restart, sleep, etc.).
   socket.on('connect', () => {
     for (const key of handlers.keys()) {
@@ -47,6 +62,8 @@ export function subscribeMirror(deviceId: string, quality: MirrorQuality, h: Han
     set!.delete(h)
     if (!set!.size) {
       handlers.delete(key)
+      const pending = retries.get(key); if (pending?.timer) window.clearTimeout(pending.timer)
+      retries.delete(key)
       s.emit('android_mirror_leave', { deviceId, quality })
     }
   }

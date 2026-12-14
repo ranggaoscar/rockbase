@@ -31,7 +31,7 @@ export interface InventoryAccount {
   active: boolean;
   lastSeenAt: string;
   missing: boolean;
-  rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null };
+  rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null; homeDeviceName: string | null };
 }
 export interface InventorySlot { userId: number; label: string; accounts: InventoryAccount[] }
 
@@ -126,7 +126,7 @@ export class AccountScanService {
     const rows = await this.prisma.androidAppAccount.findMany({ where: { deviceId }, orderBy: [{ androidUserId: 'asc' }, { active: 'desc' }, { firstSeenAt: 'asc' }] });
     const names = [...new Set(rows.map((r) => r.username))];
     const social = names.length ? await this.prisma.socialAccount.findMany({
-      where: { platform: 'Instagram' }, select: { id: true, username: true, executionEngine: true, sessionHealth: true, androidHealth: true, homeDeviceId: true },
+      where: { platform: 'Instagram' }, select: { id: true, username: true, executionEngine: true, sessionHealth: true, androidHealth: true, homeDeviceId: true, homeDevice: { select: { name: true } } },
     }) : [];
     const byName = new Map(social.map((s) => [s.username.toLowerCase(), s]));
     const slots = new Map<number, InventorySlot>();
@@ -134,7 +134,7 @@ export class AccountScanService {
       const slot = slots.get(row.androidUserId) ?? { userId: row.androidUserId, label: slotLabel(row.androidUserId), accounts: [] };
       const match = byName.get(row.username);
       slot.accounts.push({ username: row.username, active: row.active, lastSeenAt: row.lastSeenAt.toISOString(), missing: Boolean(row.missingSince),
-        rockbase: match ? { id: match.id, engine: match.executionEngine, health: match.executionEngine === 'android' ? match.androidHealth : match.sessionHealth, homeDeviceId: match.homeDeviceId } : null });
+        rockbase: match ? { id: match.id, engine: match.executionEngine, health: match.executionEngine === 'android' ? match.androidHealth : match.sessionHealth, homeDeviceId: match.homeDeviceId, homeDeviceName: match.homeDevice?.name ?? null } : null });
       slots.set(row.androidUserId, slot);
     }
     const present = rows.filter((r) => !r.missingSince);

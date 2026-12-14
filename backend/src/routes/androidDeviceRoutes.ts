@@ -47,6 +47,10 @@ router.get('/physical/discover', async (_req, res) => {
 router.post('/physical', async (req: AuthRequest, res: Response) => {
   try { res.status(201).json({ device: await phones.register(req.body || {}) }); } catch (error) { failure(res, error); }
 });
+// Phone came back with a different/missing identity marker (other PC, factory reset): operator reconnect.
+router.post('/:id/reconnect-identity', async (req: AuthRequest, res: Response) => {
+  try { res.json({ device: await phones.reconnectIdentity(String(req.params.id)) }); } catch (error) { failure(res, error); }
+});
 // Account inventory per phone: read-only scan of every Instagram app slot (main + dual app).
 router.post('/:id/scan-accounts', async (req: AuthRequest, res: Response) => {
   try { res.status(202).json({ scan: await scans.start(String(req.params.id), `operator:${req.user?.id || 'local'}`) }); } catch (error) { failure(res, error); }
@@ -63,7 +67,7 @@ router.post('/:id/accounts/map', async (req: AuthRequest, res: Response) => {
     const body = req.body || {};
     const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
     if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
-    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`) });
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`, { move: body.move === true }) });
   } catch (error) { failure(res, error); }
 });
 router.post('/:id/accounts/unmap', async (req: AuthRequest, res: Response) => {

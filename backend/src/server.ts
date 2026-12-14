@@ -111,6 +111,7 @@ import hermesAgentRoutes from './routes/hermesAgentRoutes';
 import hermesPhoneRoutes from './routes/hermesPhoneRoutes';
 import androidDeviceRoutes from './routes/androidDeviceRoutes';
 import { registerAndroidMirrorHandlers } from './services/androidMirrorSocket';
+import { PhoneConnectionWatchdog } from './services/PhoneConnectionWatchdog';
 import { scrcpyMirror } from './services/ScrcpyMirrorService';
 import androidJobRoutes from './routes/androidJobRoutes';
 import androidImageDraftRoutes from './routes/androidImageDraftRoutes';
@@ -408,6 +409,11 @@ const onListening = async () => {
     console.warn('[Server] Queue startup summary unavailable:', error instanceof Error ? error.message : error);
   }
 };
+// Plugged-in phones: recover phones the Windows ADB server lost track of (Local Mode only).
+const phoneWatchdog = runtimeMode === 'local' && process.platform === 'win32' && process.env.PHONE_ADB_WATCHDOG !== 'false'
+  ? new PhoneConnectionWatchdog(new (require('@prisma/client').PrismaClient)()) : null;
+phoneWatchdog?.start();
+
 const startHttpServer = (): void => {
   server.listen({ port: Number(port), host: listenHost }, onListening);
   server.timeout = 300000; // 5 minutes
@@ -449,6 +455,7 @@ function gracefulShutdown(signal: string) {
   sessionHealthScheduler.stop();
   stopSeoWorker();
   scrcpyMirror.stopAll('server shutdown');
+  phoneWatchdog?.stop();
   if (runtimeMode === 'local' && workerMode === 'internal') {
     void require('./queue/androidDeviceWorker').closeAndroidQueueWorker().catch((error: unknown) =>
       logger.error('Android worker shutdown failed', { error: String(error) }));

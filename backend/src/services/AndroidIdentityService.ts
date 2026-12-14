@@ -490,6 +490,12 @@ export class AndroidIdentityService {
    *             when the guest does not already hold it.
    * otherwise — read only: a missing or different marker is a defect and is never regenerated.
    */
+  /** The phone's own marker when it is a valid UUID, else null. Transport failures throw (fail closed). */
+  async readGuestMarker(serial: string): Promise<string | null> {
+    const value = (await this.transport.readMarker(serial))?.trim() ?? '';
+    return UUID_RE.test(value) ? value : null;
+  }
+
   async verifyGuest(serial: string, marker: string | null,
     options: { bootstrap?: boolean; recovery?: boolean } = {}): Promise<GuestIdentityVerdict> {
     const expected = String(marker ?? '').trim();

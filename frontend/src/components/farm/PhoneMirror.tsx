@@ -65,7 +65,7 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
     makeDecoder()
 
     const unsubscribe = subscribeMirror(deviceId, quality, {
-      meta: (m) => { canvas.width = m.width; canvas.height = m.height; makeDecoder() },
+      meta: (m) => { canvas.width = m.width; canvas.height = m.height; makeDecoder(); setState((s) => (s === 'ended' ? 'connecting' : s)) },
       packet: (p) => {
         if (!decoder || decoder.state === 'closed') makeDecoder()
         const data = new Uint8Array(p.data)
@@ -103,7 +103,7 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
       {state !== 'live' && (
         <div className="absolute inset-0 flex items-center justify-center p-3 text-center text-xs text-white/70">
           {paused ? 'Paused' : state === 'unsupported' ? 'This browser cannot decode the live stream (WebCodecs missing)'
-            : state === 'ended' ? `Stream stopped${reason ? `: ${reason}` : ''}` : 'Connecting…'}
+            : state === 'ended' ? (/FORBIDDEN|Local Mode|Too many/.test(reason) ? `Stream stopped: ${reason}` : 'Menyambung ulang…') : 'Connecting…'}
         </div>
       )}
       {state === 'live' && quality === 'focus' && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white/80">{fps} fps</span>}

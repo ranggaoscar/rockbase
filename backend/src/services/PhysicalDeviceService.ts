@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { androidRuntime, AttachedDevice } from './AndroidRuntimeService';
 import { androidIdentity, INSTAGRAM_PACKAGE } from './AndroidIdentityService';
@@ -120,19 +121,54 @@ export class PhysicalDeviceService {
     const existing = await this.prisma.androidDevice.findUnique({ where: { avdName } });
     if (existing) throw new Error(`Phone already registered as ${existing.name}`);
 
-    // The phone may carry a marker from an earlier registration (e.g. a deleted row). Never adopt it
-    // silently: a fresh row always enrolls a fresh UUID, overwriting the stale marker on purpose.
-    const decision = androidIdentity.prepareBoot({ id: 'new', avdName, persistentMarker: null });
-    if (!decision.ok || !decision.marker) throw new Error(decision.reason || 'Could not prepare phone identity');
-    const guest = await androidIdentity.verifyGuest(serial, decision.marker, { bootstrap: true });
-    if (!guest.ok) throw new Error(guest.detail);
+    // A phone travels between RockBase PCs. Its marker belongs to the PHONE, not to one PC: when the
+    // phone already carries a valid marker (registered on another PC, or a deleted row here), adopt it
+    // instead of overwriting it, otherwise the other PC would see a mismatch and lock the phone.
+    // Only a phone without a usable marker (new, or factory reset) gets a fresh one.
+    const existingMarker = await androidIdentity.readGuestMarker(serial);
+    let marker: string;
+    if (existingMarker) {
+      marker = existingMarker;
+    } else {
+      const decision = androidIdentity.prepareBoot({ id: 'new', avdName, persistentMarker: null });
+      if (!decision.ok || !decision.marker) throw new Error(decision.reason || 'Could not prepare phone identity');
+      const guest = await androidIdentity.verifyGuest(serial, decision.marker, { bootstrap: true });
+      if (!guest.ok) throw new Error(guest.detail);
+      marker = decision.marker;
+    }
     const device = await this.prisma.androidDevice.create({ data: {
       name, avdName, kind: 'PHYSICAL', hardwareSerial: serial, model, adbSerial: serial,
       status: 'READY', lastHealthcheckAt: new Date(), idleSince: new Date(),
     } });
-    await androidIdentity.commitPhysicalEnrollment(this.prisma, device.id, decision.marker);
+    await androidIdentity.commitPhysicalEnrollment(this.prisma, device.id, marker);
     logActivity({ type: 'android', entityType: 'android_device', entityId: device.id, action: 'phone-registered', status: 'created',
-      message: `Phone ${name} (${model || serial}) registered`, metadata: { serial, model } });
+      message: `Phone ${name} (${model || serial}) registered${existingMarker ? ' (existing phone identity adopted)' : ''}`,
+      metadata: { serial, model, adoptedMarker: Boolean(existingMarker) } });
     return this.prisma.androidDevice.findUniqueOrThrow({ where: { id: device.id } });
+  }
+
+  /**
+   * Operator recovery for a phone whose identity no longer matches this PC's row (registered on a
+   * RockBase that overwrote the marker, or factory reset). Same hardware serial is required. Adopts
+   * the phone's own marker when it has a valid one, otherwise re-applies this row's marker.
+   */
+  async reconnectIdentity(id: string) {
+    const device = await this.prisma.androidDevice.findUniqueOrThrow({ where: { id } });
+    const serial = physicalSerialOf(device.avdName);
+    if (device.kind !== 'PHYSICAL' || !serial) throw new Error('Only physical phones can be reconnected this way');
+    if (device.leaseOwner && device.leaseExpiresAt && device.leaseExpiresAt > new Date()) throw new Error('Phone is in use; wait for the job to finish');
+    if (!await androidRuntime.health(serial)) throw new Error('Plug the phone in and unlock it first');
+    const onPhone = await androidIdentity.readGuestMarker(serial);
+    let marker = onPhone;
+    if (!marker) {
+      marker = String(device.persistentMarker ?? '').trim() || randomUUID();
+      const guest = await androidIdentity.verifyGuest(serial, marker, { bootstrap: true });
+      if (!guest.ok) throw new Error(guest.detail);
+    }
+    await androidIdentity.commitPhysicalEnrollment(this.prisma, id, marker);
+    await this.prisma.androidDevice.update({ where: { id }, data: { status: 'READY', lastError: null, adbSerial: serial } });
+    logActivity({ type: 'android', entityType: 'android_device', entityId: id, action: 'phone-identity-reconnected', status: 'updated',
+      message: `${device.name}: identity ${onPhone ? 'adopted from the phone' : 're-applied to the phone'}`, metadata: { serial } });
+    return this.prisma.androidDevice.findUniqueOrThrow({ where: { id } });
   }
 }

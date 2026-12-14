@@ -120,10 +120,13 @@ export const androidDevices = {
         // Identity and expected-app defects outrank the cached status and are never ERROR: they need an
         // operator, not an automatic kill, and a BUSY device is left alone mid-run.
         const fitness = await deviceFitness(device, serial, Boolean(serial && ready));
+        // A plugged-in phone that only lost the ADB server for a moment (adb restart, cable wiggle)
+        // recovers on its own: nothing about the phone itself was wrong. Emulators keep the old rule.
+        const transientAdb = isPhysicalAvdName(device.avdName) && device.status === 'ERROR' && (device.lastError || '').startsWith('ADB unavailable');
         const status = fitness.defect && device.status !== 'BUSY' ? 'ATTENTION'
-          : ['ATTENTION', 'ERROR'].includes(device.status) ? device.status
+          : ['ATTENTION', 'ERROR'].includes(device.status) && !transientAdb ? device.status
           : !serial ? 'OFFLINE' : ready ? (device.status === 'BUSY' ? 'BUSY' : 'READY') : 'BOOTING';
-        const lastError = fitness.defect ? fitness.reason : fitness.appReason || device.lastError;
+        const lastError = fitness.defect ? fitness.reason : fitness.appReason || (transientAdb ? null : device.lastError);
         if (device.status !== status || device.adbSerial !== serial || (fitness.defect && device.lastError !== lastError) || (fitness.appReason && device.lastError !== fitness.appReason)) {
           await prisma.androidDevice.update({ where: { id: device.id }, data: { status, adbSerial: serial, lastError, lastHealthcheckAt: new Date() } });
           device.status = status;

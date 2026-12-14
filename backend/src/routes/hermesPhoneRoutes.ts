@@ -69,7 +69,7 @@ router.post('/phones/:id/map', async (req: Request, res: Response) => {
     const body = req.body || {};
     const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
     if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
-    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, 'hermes-agent') });
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, 'hermes-agent', { move: body.move === true }) });
   } catch (error) { err(res, error); }
 });
 
@@ -101,6 +101,11 @@ router.post('/phone-posts', async (req: Request, res: Response) => {
     }
     if (account.androidHealth !== 'HEALTHY') { res.status(409).json({ error: `Account needs attention on its phone: ${account.androidHealthReason || account.androidHealth}` }); return; }
     if (!account.homeDevice.enabled) { res.status(409).json({ error: 'Home phone is disabled' }); return; }
+    const stillLoggedIn = await prisma.androidAppAccount.findFirst({ where: { deviceId: account.homeDeviceId,
+      username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0, missingSince: null } });
+    if (!stillLoggedIn) {
+      res.status(409).json({ error: `@${account.username} is no longer logged in on ${account.homeDevice.name} (last scan). Log it in on a phone, scan that phone and map it.` }); return;
+    }
     const { file, sha256 } = await resolveUpload(media).catch((e) => { res.status(400).json({ error: e.message }); return { file: '', sha256: '' }; });
     if (!file) return;
     const key = `android-image:agent:${idempotencyKey}`;

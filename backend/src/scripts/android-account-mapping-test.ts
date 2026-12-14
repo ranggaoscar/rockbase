@@ -18,9 +18,12 @@ async function main() {
   const queued = await mk('tomsikaya');
   await prisma.post.create({ data: { workspaceId: ws.id, content: 'x', mediaUrls: '[]', accountIds: JSON.stringify([queued.id]), status: 'pending' } });
   const elsewhere = await mk('aliaasoy', { executionEngine: 'android', homeDeviceId: other.id, androidUserId: 0 });
+  const both = await mk('still_there', { executionEngine: 'android', homeDeviceId: other.id, androidUserId: 999 });
+  await prisma.androidAppAccount.create({ data: { deviceId: other.id, androidUserId: 0, username: 'aliaasoy', missingSince: new Date() } });
+  await prisma.androidAppAccount.create({ data: { deviceId: other.id, androidUserId: 999, username: 'still_there' } });
   const seen = [
     ['arnoldkawat', 0, true], ['tomsikaya', 0, false], ['aliaasoy', 0, false],
-    ['grid_garis', 999, false], ['twice', 0, false], ['twice', 999, true],
+    ['grid_garis', 999, false], ['twice', 0, false], ['twice', 999, true], ['still_there', 0, false],
   ] as const;
   for (const [username, androidUserId, active] of seen) await prisma.androidAppAccount.create({ data: { deviceId: phone.id, androidUserId, username, active } });
   await prisma.androidAppAccount.create({ data: { deviceId: phone.id, androidUserId: 0, username: 'gone_acc', missingSince: new Date() } });
@@ -31,7 +34,10 @@ async function main() {
   assert.strictEqual(by.arnoldkawat.result, 'mapped');
   assert.strictEqual(by.grid_garis.result, 'created');
   assert.strictEqual(by.tomsikaya.result, 'skipped'); assert.match(by.tomsikaya.reason!, /browser post/);
-  assert.strictEqual(by.aliaasoy.result, 'skipped'); assert.match(by.aliaasoy.reason!, /another phone/);
+  // Roaming: aliaasoy was on HP-O, but HP-O's last scan no longer shows it -> moves on its own.
+  assert.strictEqual(by.aliaasoy.result, 'moved'); assert.match(by.aliaasoy.reason!, /HP-O/);
+  // still_there is logged in on BOTH phones -> needs an explicit move.
+  assert.strictEqual(by.still_there.result, 'skipped'); assert.match(by.still_there.reason!, /Still logged in on HP-O/);
   assert.strictEqual(by.twice.result, 'skipped'); assert.match(by.twice.reason!, /more than one app slot/);
   assert.ok(!by.gone_acc, 'missing accounts are not mapped');
 
@@ -44,7 +50,13 @@ async function main() {
   const created = await prisma.socialAccount.findFirstOrThrow({ where: { username: 'grid_garis' } });
   assert.strictEqual(created.androidUserId, 999);
   assert.strictEqual(created.executionEngine, 'android');
-  assert.strictEqual((await prisma.socialAccount.findUniqueOrThrow({ where: { id: elsewhere.id } })).homeDeviceId, other.id, 'other phone untouched');
+  const roamed = await prisma.socialAccount.findUniqueOrThrow({ where: { id: elsewhere.id } });
+  assert.ok(roamed.homeDeviceId === phone.id && roamed.androidUserId === 0, 'roamed account now lives on HP-T');
+  assert.strictEqual((await prisma.socialAccount.findUniqueOrThrow({ where: { id: both.id } })).homeDeviceId, other.id, 'not moved without move:true');
+  const moved = await mapping.map(phone.id, ['still_there'], 'test', { move: true });
+  assert.strictEqual(moved[0].result, 'moved');
+  const nowHere = await prisma.socialAccount.findUniqueOrThrow({ where: { id: both.id } });
+  assert.ok(nowHere.homeDeviceId === phone.id && nowHere.androidUserId === 0, 'explicit move takes this phone slot');
 
   // Idempotent.
   const again = await mapping.map(phone.id, ['@ArnoldKawat'], 'test');
@@ -63,6 +75,6 @@ async function main() {
   assert.ok(back.executionEngine === 'chromium' && back.homeDeviceId === null && back.cookies === 'enc-cookie');
 
   await prisma.$disconnect();
-  console.log('PASS android-account-mapping: map existing (case-insensitive), create new with slot, skip queued-browser / other-phone / two-slot / missing, idempotent, inventory, unmap keeps cookies');
+  console.log('PASS android-account-mapping: map existing (case-insensitive), create new with slot, roam (auto when gone from old phone, explicit move when on both), skip queued-browser / two-slot / missing, idempotent, inventory, unmap keeps cookies');
 }
 main().catch((error) => { console.error(error); process.exit(1); });

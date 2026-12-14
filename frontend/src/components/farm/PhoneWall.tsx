@@ -25,7 +25,7 @@ export interface PhoneDevice {
   id: string; name: string; kind?: string; model?: string | null; status: string; adbSerial: string | null
   lastError?: string | null; lease?: Lease | null; queueCount?: number; _count: { accounts: number }
 }
-interface InvAccount { username: string; active: boolean; missing: boolean; rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null } }
+interface InvAccount { username: string; active: boolean; missing: boolean; rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null; homeDeviceName?: string | null } }
 interface InvSlot { userId: number; label: string; accounts: InvAccount[] }
 interface ScanProgress { state: 'running' | 'done' | 'failed'; step: string | null; error: string | null; finishedAt: string | null }
 interface Inventory { slots: InvSlot[]; lastScanAt: string | null; total: number; inRockBase: number; scan: ScanProgress | null }
@@ -54,16 +54,20 @@ function Handset({ children, glow }: { children: React.ReactNode; glow?: boolean
   </div>
 }
 
-function AccountRow({ a, deviceId, onMap, busy }: { a: InvAccount; deviceId: string; onMap: (u: string) => void; busy: boolean }) {
+function AccountRow({ a, deviceId, onMap, busy }: { a: InvAccount; deviceId: string; onMap: (u: string, move: boolean) => void; busy: boolean }) {
   const rb = a.rockbase
   const here = rb?.engine === 'android' && rb.homeDeviceId === deviceId
+  const elsewhere = rb?.engine === 'android' && rb.homeDeviceId && rb.homeDeviceId !== deviceId
   return <li className={cn('flex items-center gap-2.5 py-1.5', a.missing && 'opacity-45')}>
     <span className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold uppercase',
       a.active ? 'bg-patina/20 text-patina ring-1 ring-patina/50' : 'bg-white/[.06] text-muted-foreground')}>{a.username.slice(0, 1)}</span>
     <span className="min-w-0 flex-1 truncate text-sm">@{a.username}{a.active && <span className="ml-1.5 hidden text-xs text-patina sm:inline">aktif di layar</span>}</span>
     {a.missing ? <span className="text-xs text-muted-foreground">tidak terlihat lagi</span>
       : here ? <span className="inline-flex items-center gap-1 text-xs text-patina" title={`Terhubung: agent memakai HP ini untuk akun ini · ${rb?.health}`}><Check className="h-3.5 w-3.5" />terhubung</span>
-      : <button type="button" disabled={busy} onClick={() => onMap(a.username)} title={rb ? 'Sekarang diposting lewat browser. Pindahkan ke HP ini.' : 'Belum ada di RockBase. Tambahkan dan posting lewat HP ini.'}
+      : elsewhere ? <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">di {rb?.homeDeviceName || 'HP lain'}
+          <button type="button" disabled={busy} onClick={() => onMap(a.username, true)} title="Akun ini juga login di HP ini. Agent akan memakai HP ini."
+            className="rounded-full border border-border px-2.5 py-0.5 text-foreground transition-colors hover:border-patina/60 disabled:opacity-50">Pindah ke sini</button></span>
+      : <button type="button" disabled={busy} onClick={() => onMap(a.username, false)} title={rb ? 'Sekarang diposting lewat browser. Pindahkan ke HP ini.' : 'Belum ada di RockBase. Tambahkan dan posting lewat HP ini.'}
           className={cn('rounded-full px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50', rb ? 'border border-border text-muted-foreground hover:border-patina/60 hover:text-foreground' : 'bg-amber-400/10 text-amber-300 hover:bg-amber-400/20')}>
           {rb ? 'Hubungkan' : 'Baru · hubungkan'}</button>}
   </li>
@@ -80,15 +84,23 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
 
   const [mapping, setMapping] = useState(false)
   const [mapMsg, setMapMsg] = useState('')
-  async function map(usernames: string[] | 'all') {
+  async function map(usernames: string[] | 'all', move = false) {
     setMapping(true); setMapMsg(''); setErr('')
     try {
-      const { data } = await api.post<{ outcomes: { username: string; result: string; reason?: string }[] }>(`/android/devices/${device.id}/accounts/map`, usernames === 'all' ? { all: true } : { usernames })
-      const ok = data.outcomes.filter((o) => o.result === 'mapped' || o.result === 'created').length
+      const { data } = await api.post<{ outcomes: { username: string; result: string; reason?: string }[] }>(`/android/devices/${device.id}/accounts/map`, usernames === 'all' ? { all: true } : { usernames, move })
+      const ok = data.outcomes.filter((o) => ['mapped', 'created', 'moved'].includes(o.result)).length
       const skipped = data.outcomes.filter((o) => o.result === 'skipped')
       setMapMsg(`${ok} akun terhubung ke ${device.name}${skipped.length ? `. ${skipped.length} dilewati: ${skipped.map((s) => `@${s.username} (${s.reason})`).join('; ')}` : ''}`)
       await load()
     } catch (e: any) { setErr(e.response?.data?.error || e.message) }
+    finally { setMapping(false) }
+  }
+
+  const identityProblem = (device.status === 'ATTENTION' || device.status === 'ERROR') && /identity|marker/i.test(device.lastError || '')
+  async function reconnectIdentity() {
+    setMapping(true); setErr(''); setMapMsg('')
+    try { await api.post(`/android/devices/${device.id}/reconnect-identity`); setMapMsg(`${device.name} tersambung lagi.`) }
+    catch (e: any) { setErr(e.response?.data?.error || e.message) }
     finally { setMapping(false) }
   }
 
@@ -137,8 +149,12 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
 
       <p className={cn('mt-4 flex items-center gap-2 text-sm font-medium', act.tone === 'agent' && 'text-sky-300')}>
         <Circle className={cn('h-2.5 w-2.5 fill-current stroke-none', act.tone === 'agent' ? 'animate-pulse text-sky-400' : toneDot[act.tone])} />
-        {act.label}{act.detail && <span className="truncate font-normal text-muted-foreground">— {act.detail}</span>}
+        {act.label}{act.detail && !identityProblem && <span className="truncate font-normal text-muted-foreground">— {act.detail}</span>}
       </p>
+      {identityProblem && <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-amber-400/30 bg-amber-400/[.06] p-3 text-sm">
+        <span className="min-w-0 flex-1">HP ini dikenali dengan identitas berbeda (pernah dipakai di komputer lain, atau di-reset). Pastikan ini memang {device.name}, lalu sambungkan lagi.</span>
+        <Button size="sm" variant="outline" disabled={mapping} onClick={reconnectIdentity}>Sambungkan lagi</Button>
+      </div>}
 
       <div className="mt-4 flex flex-wrap items-end justify-between gap-3 border-t border-border pt-4 sm:mt-5 sm:pt-5">
         <div>
@@ -171,7 +187,7 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
               <span className="font-semibold">{slotName(userId, info?.users.find((u) => u.userId === userId)?.name)}</span>
               <span className="text-muted-foreground">{s ? `${present.length} akun` : 'Instagram terpasang'}</span>
             </h4>
-            {s ? <ul className="mt-1 max-h-72 overflow-y-auto pr-1">{s.accounts.map((a) => <AccountRow key={a.username} a={a} deviceId={device.id} busy={mapping} onMap={(u) => map([u])} />)}</ul>
+            {s ? <ul className="mt-1 max-h-72 overflow-y-auto pr-1">{s.accounts.map((a) => <AccountRow key={a.username} a={a} deviceId={device.id} busy={mapping} onMap={(u, move) => map([u], move)} />)}</ul>
               : <p className="py-3 text-sm text-muted-foreground">Scan untuk melihat akun di slot ini.</p>}
           </section>
         })}
