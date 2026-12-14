@@ -8,6 +8,7 @@ interface Props {
   className?: string
   /** Pause the stream (e.g. tile scrolled out of view, or the same phone is open in focus). */
   paused?: boolean
+  onFps?: (frames: number | null) => void
   /** Click on the video, in device-capture pixel coordinates scaled to 0..1. */
   onPoint?: (point: { x: number; y: number }) => void
 }
@@ -16,13 +17,12 @@ interface Props {
  * Live, read-only phone screen. Decodes H.264 in the browser (WebCodecs, GPU when available) and
  * only streams while visible, so a grid of phones costs little when most tiles are off-screen.
  */
-export default function PhoneMirror({ deviceId, quality, className, paused, onPoint }: Props) {
+export default function PhoneMirror({ deviceId, quality, className, paused, onPoint, onFps }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const [visible, setVisible] = useState(true)
   const [state, setState] = useState<'connecting' | 'live' | 'ended' | 'unsupported'>('connecting')
   const [reason, setReason] = useState('')
-  const [fps, setFps] = useState(0)
 
   useEffect(() => {
     const el = boxRef.current
@@ -44,7 +44,10 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
     let frames = 0
     let lastFrames = 0
     setState('connecting'); setReason('')
-    const fpsTimer = window.setInterval(() => { setFps(frames - lastFrames); lastFrames = frames }, 1000)
+    const fpsTimer = onFps && window.setInterval(() => {
+      onFps(frames > lastFrames ? frames - lastFrames : null)
+      lastFrames = frames
+    }, 1000)
 
     const makeDecoder = () => {
       decoder?.close()
@@ -87,9 +90,10 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
     return () => {
       unsubscribe()
       window.clearInterval(fpsTimer)
+      onFps?.(null)
       try { decoder?.close() } catch { /* already closed */ }
     }
-  }, [deviceId, quality, paused, visible])
+  }, [deviceId, quality, paused, visible, onFps])
 
   const click = (event: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onPoint || state !== 'live') return
@@ -106,7 +110,6 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
             : state === 'ended' ? (/FORBIDDEN|Local Mode|Too many/.test(reason) ? `Stream stopped: ${reason}` : 'Menyambung ulang…') : 'Connecting…'}
         </div>
       )}
-      {state === 'live' && quality === 'focus' && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white/80">{fps} fps</span>}
     </div>
   )
 }

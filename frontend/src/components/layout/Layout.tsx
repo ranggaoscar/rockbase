@@ -36,7 +36,7 @@ function RailPlace({ place, pathname }: { place: NavPlace; pathname: string }) {
           active ? 'border-patina/35 bg-patina/15 shadow-[inset_0_1px_0_hsl(0_0%_100%/0.08)]' : 'border-transparent bg-secondary/40 group-hover:border-border')}>
           <Icon className={cn('h-[15px] w-[15px]', active && 'text-patina')} />
         </span>
-        <span className="flex-1 truncate font-medium">{place.label}</span>
+        <span className={cn('flex-1 font-medium', place.id === 'phones' ? 'min-w-0 text-balance leading-tight' : 'truncate')}>{place.label}</span>
         {locked ? <Lock className="h-3 w-3 text-muted-foreground" aria-label="Local Mode only" /> : null}
       </Link>
     </div>
