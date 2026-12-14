@@ -131,21 +131,13 @@ export default function AndroidFarm() {
   const limit = maxConcurrent ?? tooling?.maxConcurrent ?? null
   const queued = devices.reduce((total, device) => total + (device.queueCount ?? 0), 0)
 
-  return <div className="space-y-6">
-    <div className="flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h1 className="text-xl font-bold">Phones</h1>
-        <p className="text-sm text-muted-foreground">HP fisik lewat USB dan emulator lokal</p>
-      </div>
-      <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-        <span className="rounded border border-border px-2 py-1">Running <span className="font-mono font-semibold text-foreground">{runningCount}</span> / {limit ?? '—'}</span>
-        <span className="rounded border border-border px-2 py-1">Queued jobs <span className="font-mono font-semibold text-foreground">{queued}</span></span>
-        <span className="rounded border border-border px-2 py-1">Registered <span className="font-mono font-semibold text-foreground">{devices.length}</span></span>
-      </div>
-    </div>
+  return <div className="space-y-10">
     {error && <p role="alert" className="rounded border border-red-500/40 p-3 text-sm text-red-400">{error}</p>}
     <PhoneWall devices={devices} onChanged={reload} />
-    <h2 className="pt-2 text-lg font-semibold">Emulator</h2>
+    <details className="group rounded-[20px] border border-border px-5 py-4">
+      <summary className="cursor-pointer list-none text-sm font-medium text-muted-foreground marker:hidden group-open:mb-4">
+        Emulator (lanjutan) · Running <span className="font-mono text-foreground">{runningCount}</span> / {limit ?? '—'} · antre <span className="font-mono text-foreground">{queued}</span>
+      </summary>
     {tooling && <p className="text-sm text-muted-foreground">ADB: {tooling.adb ? 'available' : 'missing'} · Emulator: {tooling.emulator ? 'available' : 'missing'}{tooling.error && ` · ${tooling.error}`}</p>}
     <div className="flex flex-wrap items-end gap-3 rounded-lg border border-border p-4">
       <label className="text-sm">Device name<input aria-label="Device name" className="mt-1 block rounded border border-border bg-background p-2" value={name} onChange={e => setName(e.target.value)} placeholder="RockDroid-01" /></label>
@@ -183,6 +175,7 @@ export default function AndroidFarm() {
       <p className="text-[10px] text-muted-foreground">Live screenshot, tap / swipe, Back / Home, text entry, Wake and Open Instagram run inside the device panel. A busy or leased device rejects controls until it is free.</p>
     </div>
     })}</div>
+    </details>
     {controlTarget && <AndroidControlPanel device={controlTarget} onClose={closeControl} />}
   </div>
 }

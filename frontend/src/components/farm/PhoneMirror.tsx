@@ -106,7 +106,7 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
             : state === 'ended' ? `Stream stopped${reason ? `: ${reason}` : ''}` : 'Connecting…'}
         </div>
       )}
-      {state === 'live' && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white/80">{fps} fps</span>}
+      {state === 'live' && quality === 'focus' && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[10px] text-white/80">{fps} fps</span>}
     </div>
   )
 }

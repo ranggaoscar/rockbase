@@ -6,12 +6,14 @@ import { androidDevices, androidMaxConcurrent } from '../services/AndroidDeviceS
 import { androidRuntime } from '../services/AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService';
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
+import { AccountScanService } from '../services/AccountScanService';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
 const router = Router();
 const prisma = new PrismaClient();
 const leases = new AndroidDeviceLeaseService(prisma);
 const phones = new PhysicalDeviceService(prisma);
+const scans = new AccountScanService(prisma, leases);
 router.use((_req, res, next) => {
   if (getRockBaseMode() !== 'local' || process.platform !== 'win32') {
     res.status(501).json({ error: 'Android Farm requires Windows Local Mode' });
@@ -42,6 +44,16 @@ router.get('/physical/discover', async (_req, res) => {
 });
 router.post('/physical', async (req: AuthRequest, res: Response) => {
   try { res.status(201).json({ device: await phones.register(req.body || {}) }); } catch (error) { failure(res, error); }
+});
+// Account inventory per phone: read-only scan of every Instagram app slot (main + dual app).
+router.post('/:id/scan-accounts', async (req: AuthRequest, res: Response) => {
+  try { res.status(202).json({ scan: await scans.start(String(req.params.id), `operator:${req.user?.id || 'local'}`) }); } catch (error) { failure(res, error); }
+});
+router.get('/:id/accounts', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    res.json({ ...(await scans.inventory(id)), scan: scans.status(id) });
+  } catch (error) { failure(res, error); }
 });
 router.get('/mirror/status', (_req, res) => { res.json({ sessions: scrcpyMirror.status() }); });
 

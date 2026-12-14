@@ -122,6 +122,8 @@ model AndroidDevice {
   kind               String    @default("EMULATOR")
   hardwareSerial     String?   @unique
   model              String?
+  lastAccountScanAt  DateTime?
+  appAccounts        AndroidAppAccount[]
 
   @@index([status, idleSince])
   @@index([leaseExpiresAt])
@@ -381,4 +383,21 @@ enum IdempotencyStatus {
   COMPLETED
   FAILED
   UNKNOWN
+}
+
+/// Instagram accounts seen logged in on a device's app slot (read-only inventory from an account scan).
+/// Matching to SocialAccount is by username at read time; a scan never changes SocialAccount rows.
+model AndroidAppAccount {
+  id            String        @id @default(uuid())
+  deviceId      String
+  androidUserId Int
+  username      String
+  active        Boolean       @default(false)
+  firstSeenAt   DateTime      @default(now())
+  lastSeenAt    DateTime      @default(now())
+  missingSince  DateTime?
+  device        AndroidDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, androidUserId, username])
+  @@index([username])
 }

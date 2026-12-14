@@ -59,7 +59,7 @@ export const toolsPlace: NavPlace = {
     { label: 'Google', path: '/setup/google', icon: KeyRound, availability: 'local', keywords: 'gsc search console connect oauth' },
     { label: 'Accounts', path: '/accounts', icon: Users },
     { label: 'Sessions', path: '/farm', icon: MonitorSmartphone, keywords: 'farm view session control recovery' },
-    { label: 'Phones', path: '/android-farm', icon: Smartphone, availability: 'local', keywords: 'android hp phone device farm mirror' },
+    { label: 'HP', path: '/android-farm', icon: Smartphone, availability: 'local', keywords: 'android hp phone device farm mirror' },
     { label: 'Proxies', path: '/proxies', icon: Network },
     { label: 'Warming', path: '/warming', icon: Leaf },
     { label: 'Engagement', path: '/engagement', icon: Heart },
