@@ -9,6 +9,7 @@ import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
 import { AccountScanService } from '../services/AccountScanService';
 import { AccountMappingService } from '../services/AccountMappingService';
 import { campaignMonitor, controlCampaign, validCampaignKey } from '../services/PhoneCampaignService';
+import { phoneScreenOff } from '../services/PhoneScreenOff';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
 const router = Router();
@@ -114,8 +115,8 @@ router.get('/', async (_req, res) => {
     const counts = new Map(queued.map(item => [item.deviceId, item._count.id]));
     // Emulator boot budget only; plugged-in phones are listed separately and never use these slots.
     const running = await androidRuntime.connected().then((serials) => serials.filter((s) => /^emulator-\d+$/.test(s))).catch(() => null);
-    res.json({ devices: devices.map(device => ({ ...device, queueCount: counts.get(device.id) || 0,
-      lease: device.leaseOwner ? { ownerId: device.leaseOwner, jobId: device.leaseJobId, expiresAt: device.leaseExpiresAt } : null })),
+    res.json({ devices: await Promise.all(devices.map(async device => ({ ...device, screenOff: await phoneScreenOff.enabled(device), queueCount: counts.get(device.id) || 0,
+      lease: device.leaseOwner ? { ownerId: device.leaseOwner, jobId: device.leaseJobId, expiresAt: device.leaseExpiresAt } : null }))),
       running: running?.length ?? null, maxConcurrent: androidMaxConcurrent() });
   } catch (error) { failure(res, error); }
 });
@@ -137,6 +138,32 @@ router.get('/:id/screenshot', async (req: AuthRequest, res: Response) => {
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store');
     res.send(image);
+  } catch (error) { failure(res, error); }
+});
+
+router.post('/:id/screen-off', async (req: AuthRequest, res: Response) => {
+  const id = String(req.params.id);
+  const enabled = req.body?.enabled;
+  if (!req.is('application/json') || typeof enabled !== 'boolean') {
+    res.status(400).json({ error: 'Pilih aktif atau nonaktif.' }); return;
+  }
+  try {
+    const device = await prisma.androidDevice.findUnique({ where: { id } });
+    if (!device) { res.status(404).json({ error: 'HP tidak ditemukan.' }); return; }
+    if (device.kind !== 'PHYSICAL' || !device.persistentMarker || (enabled && device.status !== 'READY')) {
+      res.status(409).json({ error: 'Sambungkan HP terdaftar dan pastikan statusnya Siap.' }); return;
+    }
+    const lease = await leases.acquire(id, `operator:screen-off:${req.user?.id || 'local'}`);
+    if (!lease) { res.status(409).json({ error: 'HP sedang digunakan atau perlu diperiksa.' }); return; }
+    try {
+      await lease.assertOwner();
+      const current = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
+      if (current.persistentMarker !== device.persistentMarker || (enabled && current.status !== 'READY')) {
+        throw new Error('Kondisi HP berubah. Cek ulang.');
+      }
+      await phoneScreenOff.configure(current, enabled, () => lease.assertOwner());
+      res.json({ screenOff: await phoneScreenOff.enabled(current) });
+    } finally { await lease.release(); }
   } catch (error) { failure(res, error); }
 });
 

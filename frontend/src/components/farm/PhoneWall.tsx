@@ -26,6 +26,7 @@ interface Discovered {
 }
 interface Lease { ownerId: string; jobId: string; expiresAt: string }
 export interface PhoneDevice {
+  screenOff?: boolean; enabled?: boolean
   id: string; name: string; kind?: string; model?: string | null; status: string; adbSerial: string | null
   lastError?: string | null; lease?: Lease | null; queueCount?: number; _count: { accounts: number }
 }
@@ -95,6 +96,38 @@ function AccountRow({ a, deviceId, onMap, busy }: { a: InvAccount; deviceId: str
           className={cn('rounded-full px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50', rb ? 'border border-border text-muted-foreground hover:border-patina/60 hover:text-foreground' : 'bg-amber-400/10 text-amber-300 hover:bg-amber-400/20')}>
           {rb ? 'Hubungkan' : 'Baru · hubungkan'}</button>}
   </li>
+}
+
+function ScreenOffSwitch({ device, onChanged }: { device: PhoneDevice; onChanged: () => void }) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const enabled = device.screenOff === true
+  const blocked = !!device.lease || device.enabled === false || (device.status !== 'READY' && !(enabled && device.status === 'OFFLINE'))
+  async function toggle() {
+    if (pending || blocked) return
+    setPending(true); setError('')
+    try {
+      const { data } = await api.post(`/android/devices/${device.id}/screen-off`, { enabled: !enabled })
+      if (data.screenOff !== !enabled) throw new Error('Cek ulang pengaturan layar.')
+      await onChanged()
+    } catch (err: any) { setError(err.response?.data?.error || err.message) }
+    finally { setPending(false) }
+  }
+  const help = pending ? (enabled ? 'Menonaktifkan…' : 'Menguji layar mati dan menyala kembali…')
+    : enabled ? 'Layar mati saat posting, lalu menyala lagi. HP tetap terbuka.'
+      : blocked ? 'Aktifkan saat HP siap dan tidak digunakan.' : 'Uji layar sebentar. Saat posting, hanya layar fisik yang mati.'
+  return <div className="mt-3">
+    <button type="button" role="switch" aria-checked={enabled} aria-label={`Screen Off otomatis · ${device.name}`}
+      aria-describedby={`screen-off-${device.id}`} disabled={pending || blocked} onClick={toggle}
+      className="flex min-h-10 items-center gap-2.5 rounded-md text-left text-sm font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-patina disabled:opacity-60">
+      <span aria-hidden="true" className={cn('flex h-5 w-9 shrink-0 items-center rounded-full p-0.5', enabled ? 'bg-patina' : 'bg-white/25')}>
+        <span className={cn('h-4 w-4 rounded-full motion-safe:transition-transform', enabled ? 'translate-x-4 bg-background' : 'bg-foreground')} />
+      </span>
+      Screen Off otomatis
+    </button>
+    <p id={`screen-off-${device.id}`} role="status" className="text-xs leading-relaxed text-muted-foreground">{help}</p>
+    {error && <p role="alert" className="mt-1 text-sm text-amber-300">{error}</p>}
+  </div>
 }
 
 function PhoneBay({ device, info, onFocus, onChanged }: { device: PhoneDevice; info?: Discovered; onFocus: () => void; onChanged: () => void }) {
@@ -215,6 +248,7 @@ function PhoneBay({ device, info, onFocus, onChanged }: { device: PhoneDevice; i
         </p>
         {act.detail && !identityProblem && act.tone !== 'ok' && <p className={cn('mt-2 text-sm', act.tone === 'agent' ? 'text-sky-300' : 'text-muted-foreground')}>{act.detail}</p>}
       </header>
+      {typeof device.screenOff === 'boolean' && !identityProblem && <ScreenOffSwitch device={device} onChanged={onChanged} />}
       {identityProblem && <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-amber-400/30 bg-amber-400/[.06] p-3 text-sm">
         <span className="min-w-0 flex-1">HP ini dikenali dengan identitas berbeda (pernah dipakai di komputer lain, atau di-reset). Pastikan ini memang {device.name}, lalu sambungkan lagi.</span>
         <Button size="sm" variant="outline" disabled={mapping} onClick={reconnectIdentity}>Sambungkan lagi</Button>
@@ -234,7 +268,7 @@ function PhoneBay({ device, info, onFocus, onChanged }: { device: PhoneDevice; i
         {logoutHold ? <Button onClick={checkPhone} disabled={checkingPhone || mapping || running || !!verifying || !!device.lease} className="gap-2">
           {checkingPhone ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
           {checkingPhone ? 'Mengecek HP…' : 'Sudah ditutup, cek HP'}
-        </Button> : <Button onClick={scan} variant={unmappedCount > 0 ? 'outline' : 'default'} disabled={offline || running || !!verifying || act.tone === 'agent'} className="gap-2">
+        </Button> : <Button onClick={scan} variant={unmappedCount > 0 ? 'outline' : 'default'} disabled={offline || running || !!device.lease || !!verifying || act.tone === 'agent'} className="gap-2">
           {running ? <Loader2 className="h-4 w-4 animate-spin" /> : inv?.lastScanAt ? <RefreshCw className="h-4 w-4" /> : <ScanSearch className="h-4 w-4" />}
           {running ? 'Sedang scan…' : inv?.lastScanAt ? 'Scan ulang' : 'Scan akun di HP ini'}
         </Button>}
