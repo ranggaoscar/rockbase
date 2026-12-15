@@ -20,6 +20,8 @@
     "test:android-physical": "ts-node --transpile-only src/scripts/android-physical-test.ts",
     "test:android-phone-watchdog": "ts-node --transpile-only src/scripts/android-phone-watchdog-test.ts",
     "test:android-account-scan": "ts-node --transpile-only src/scripts/android-account-scan-test.ts",
+    "test:android-instagram-458": "ts-node --transpile-only src/scripts/android-instagram-458-test.ts",
+    "test:android-phone-pacing": "ts-node --transpile-only src/scripts/android-phone-pacing-test.ts",
     "android:mirror-probe": "ts-node --transpile-only src/scripts/android-mirror-probe.ts",
     "migrate-safe": "ts-node src/scripts/backup-now.ts && npx prisma migrate dev",
     "test": "echo \"Error: no test specified\" && exit 1",

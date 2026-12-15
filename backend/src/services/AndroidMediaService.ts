@@ -41,6 +41,10 @@ export class AndroidMediaService {
       const actual = (await this.run(['-s', serial, 'shell', 'sha256sum', remote])).split(/\s+/)[0];
       const expected = createHash('sha256').update(file).digest('hex');
       if (actual !== expected) throw new Error('Media transfer checksum mismatch');
+      // adb push keeps the PC file's mtime, but Instagram's picker shows the time the photo reached the
+      // gallery. The adapter finds the staged tile by matching the two, so stamp the device copy "now"
+      // right before the scan (observed: a 09:55 upload staged at 10:06 was otherwise never found).
+      await this.run(['-s', serial, 'shell', 'touch', remote]);
       await this.run(['-s', serial, 'shell', 'am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', `file://${remote}`]);
       return { remote, bytes: stat.size, sha256: actual };
     } catch (error) {
@@ -53,6 +57,8 @@ export class AndroidMediaService {
     this.validate(serial, jobId);
     if (remote !== `${androidDirectory}/${jobId}.jpg` && remote !== `${androidDirectory}/${jobId}.png`) throw new Error('Refusing to remove file outside this job staging path');
     await this.run(['-s', serial, 'shell', 'rm', '-f', remote]);
+    // Re-scan the now-missing path so the gallery drops its tile instead of showing a blank one.
+    await this.run(['-s', serial, 'shell', 'am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', `file://${remote}`]).catch(() => undefined);
   }
 }
 

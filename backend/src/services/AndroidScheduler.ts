@@ -4,6 +4,7 @@ import { androidDevices, androidMaxConcurrent } from './AndroidDeviceService';
 import { androidRuntime } from './AndroidRuntimeService';
 import { AndroidPreparedStateService, isSafeToExpire, preparedHoldUntil } from './AndroidPreparedStateService';
 import { logActivity } from './ActivityLogService';
+import { decidePacing, paceProfile, wibDayStart } from './PhonePostPacing';
 import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 import { InstagramAndroidWorker, InstagramJobOutcome } from './instagram/InstagramAndroidWorker';
 
@@ -13,7 +14,9 @@ export const androidIdleGraceMinutes = () => {
   return value;
 };
 
-export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FAILED' | 'AMBIGUOUS' | 'NEEDS_ATTENTION' | 'READY_FOR_REAL_POST'; reason?: string; result?: Record<string, unknown> };
+export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FAILED' | 'AMBIGUOUS' | 'NEEDS_ATTENTION' | 'READY_FOR_REAL_POST'; reason?: string; result?: Record<string, unknown>;
+  /** WAITING only: earliest moment worth re-checking (the queue sleeps until then, capped). */
+  retryAt?: Date };
 
 export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; }
 export type InstagramRunnerFactory = (serial: string, androidUserId?: number) => InstagramRunner;
@@ -89,11 +92,22 @@ export class AndroidScheduler {
       await this.prisma.androidJob.update({ where: { id: jobId }, data: { status: 'SKIPPED', reason, finishedAt: new Date() } });
       return { status: 'SKIPPED', reason };
     }
+    if (job.type === 'ANDROID_IMAGE_POST' && paceProfile(job.pace)) {
+      // Paced (agent) posts: active hours, per-account daily limit and human pauses between accounts
+      // on the same phone. Checked against what really ran on the device, not only the plan.
+      const gate = await this.pacingGate(job);
+      if (gate.action === 'skip') {
+        await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED' }, data: { status: 'SKIPPED', reason: gate.reason, finishedAt: new Date() } });
+        this.activity(jobId, account.workspaceId, account.id, 'pacing', 'skipped', { reason: gate.reason });
+        return { status: 'SKIPPED', reason: gate.reason };
+      }
+      if (gate.action === 'wait') return this.wait(jobId, gate.reason, gate.until);
+    }
     if (job.type === 'ANDROID_IMAGE_POST') {
       // A prepared post reserves its device for a bounded window: another job must not navigate away
       // from the screen that is waiting for a publish decision. The job waits instead of failing.
       const hold = await this.preparedHold(job.deviceId);
-      if (hold) return this.wait(jobId, `Device is holding a prepared post until ${hold.until.toISOString()}; publish approval or hold expiry required`);
+      if (hold) return this.wait(jobId, `Device is holding a prepared post until ${hold.until.toISOString()}; publish approval or hold expiry required`, hold.until);
     }
     const lease = await this.leases.acquire(job.deviceId, jobId);
     if (!lease) return this.wait(jobId, 'Device leased or needs operator attention');
@@ -288,9 +302,24 @@ export class AndroidScheduler {
     return expired;
   }
 
-  private async wait(jobId: string, reason: string): Promise<AndroidOutcome> {
+  private async wait(jobId: string, reason: string, retryAt?: Date): Promise<AndroidOutcome> {
     await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED' }, data: { reason } });
-    return { status: 'WAITING', reason };
+    return { status: 'WAITING', reason, retryAt };
+  }
+
+  private async pacingGate(job: { id: string; accountId: string; deviceId: string; pace: string | null; notBefore: Date | null }) {
+    const pace = paceProfile(job.pace);
+    if (!pace) return { action: 'run' as const };
+    const now = new Date();
+    const [lastSession, lastPublish, accountPostsToday] = await Promise.all([
+      // Sessions that really used the phone (started), from any account on it.
+      this.prisma.androidJob.findFirst({ where: { deviceId: job.deviceId, type: 'ANDROID_IMAGE_POST', id: { not: job.id }, startedAt: { not: null }, finishedAt: { not: null } },
+        orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } }),
+      this.prisma.androidJob.findFirst({ where: { deviceId: job.deviceId, publishBoundaryAt: { not: null } }, orderBy: { publishBoundaryAt: 'desc' }, select: { publishBoundaryAt: true } }),
+      this.prisma.androidJob.count({ where: { accountId: job.accountId, publishBoundaryAt: { gte: wibDayStart(now) } } }),
+    ]);
+    return decidePacing({ now, jobId: job.id, pace, notBefore: job.notBefore, lastSessionEndAt: lastSession?.finishedAt ?? null,
+      lastPublishAt: lastPublish?.publishBoundaryAt ?? null, accountPostsToday });
   }
 
   async sweepIdle() {

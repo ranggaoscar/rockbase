@@ -33,7 +33,12 @@ export function startAndroidQueueWorker() {
   if (getRockBaseMode() !== 'local' || process.platform !== 'win32' || worker) return;
   worker = new Worker<{ jobId: string }>('androidDeviceQueue', async (job) => {
     const outcome = await androidScheduler.run(job.data.jobId);
-    if (outcome.status === 'WAITING') await enqueueAndroidJob(job.data.jobId, 5000);
+    if (outcome.status === 'WAITING') {
+      // Paced posts can wait hours; sleep until their moment instead of polling every 5 s (capped so
+      // an operator change — new phone, cancelled job — is picked up within ten minutes).
+      const until = outcome.retryAt ? outcome.retryAt.getTime() - Date.now() : 0;
+      await enqueueAndroidJob(job.data.jobId, Math.min(Math.max(until, 5000), 10 * 60_000));
+    }
     return outcome;
   }, { connection, concurrency: Math.max(2, androidMaxConcurrent() + 1), lockDuration: 5 * 60_000, maxStalledCount: 1 });
   worker.on('failed', (job, error) => logger.error('Android queue delivery failed', { jobId: job?.data.jobId, error: error.message }));

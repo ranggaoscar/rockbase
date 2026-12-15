@@ -88,7 +88,9 @@ export class AdbScanTransport implements ScanTransport {
   }
   async dump() {
     const remote = '/sdcard/rockbase-scan-dump.xml';
-    await this.adb(['shell', 'uiautomator', 'dump', remote]);
+    // Delete first: a failed dump ("could not get idle state") must never return the previous screen.
+    const out = await this.adb(['shell', `rm -f ${remote}; uiautomator dump ${remote}`]);
+    if (!/dumped to/i.test(out)) throw new Error(`UI hierarchy unavailable: ${out.trim().split(/\r?\n/).pop() || 'no output'}`);
     const xml = await this.adb(['shell', 'cat', remote]);
     await this.adb(['shell', 'rm', '-f', remote]).catch(() => undefined);
     return parseUiXml(xml);

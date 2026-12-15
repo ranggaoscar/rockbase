@@ -3,6 +3,7 @@ import { promises as fs } from 'fs';
 import { PrismaClient } from '@prisma/client';
 import { logActivity } from '../ActivityLogService';
 import { androidMedia } from '../AndroidMediaService';
+import { paceProfile, randomIn } from '../PhonePostPacing';
 import {
   InstagramIdentityMismatchError, InstagramPublishNotApprovedError, InstagramScreenExpectationError,
   InstagramSecurityError, InstagramUiAdapter, InstagramUiNotInspectedError,
@@ -45,7 +46,7 @@ const normalized = (username: string) => username.trim().replace(/^@/, '').toLow
 export class InstagramAndroidWorker {
   /**
    * Publish approval is read per run (never cached): with it unset the worker can only prepare.
-   * It must stay unset until pressShare is implemented and an operator grants publish approval.
+   * The adapter refuses Share on its own too when it is unset (defence in depth).
    */
   private get publishApproved(): boolean {
     return process.env.ANDROID_PUBLISH_APPROVED === 'true';
@@ -57,6 +58,8 @@ export class InstagramAndroidWorker {
     /** Emulator serial the adapter is bound to; used for media staging/cleanup. */
     private readonly serial: string,
     private readonly media: MediaStager = androidMedia,
+    /** Randomness for session lengths (tests inject a fixed sequence). */
+    private readonly random: () => number = Math.random,
   ) {}
 
   async run(jobId: string, preparationOnly = false): Promise<InstagramJobOutcome> {
@@ -102,6 +105,7 @@ export class InstagramAndroidWorker {
 
     let staged: { remote: string } | null = null;
     try {
+      await this.adapter.beginSession?.();
       // 1. Media staging (checksum verified against the device copy inside the stager).
       staged = await this.media.stage(this.serial, jobId, job.mediaPath);
       this.activity(job.account.workspaceId, job.accountId, jobId, 'stage', 'completed', { remote: staged.remote });
@@ -140,6 +144,17 @@ export class InstagramAndroidWorker {
         data: { androidVerifiedUsername: detected, androidLastVerifiedAt: new Date(), androidHealth: 'HEALTHY', androidHealthReason: null } });
       this.activity(account.workspaceId, account.id, jobId, 'identity', 'completed', { detected });
 
+      // 3b. Paced jobs (agent batches) look like a person opening the app: a read-only scroll through
+      //     the home feed first. Scrolling only — no likes, follows or taps on anyone's content.
+      const pace = paceProfile(job.pace);
+      if (pace && this.adapter.browseFeed) {
+        const warm = await this.adapter.browseFeed({ durationMs: randomIn(pace.warmupMs, this.random) });
+        await this.assertNoSecurityPrompt('warmup');
+        this.activity(account.workspaceId, account.id, jobId, 'warmup', 'completed', { seconds: Math.round(warm.ms / 1000), swipes: warm.swipes });
+      }
+      // Post counter before anything is built: the publication check compares against it.
+      const postCountBefore = this.adapter.readPostCount ? await this.adapter.readPostCount().catch(() => null) : null;
+
       // 4. Build the post, checking for security surfaces after every navigation step.
       await this.adapter.openCreatePost();
       await this.assertNoSecurityPrompt('create-post');
@@ -167,6 +182,8 @@ export class InstagramAndroidWorker {
           selectedImageCount: selection.selectedImageCount,
           caption: job.caption,
           captionVerified: prepared.captionText === job.caption,
+          captionReadable: prepared.captionReadable !== false,
+          postCountBefore,
           shareSelector: prepared.shareSelector,
           shareInvocationCount: 0,
           publishApproved: false,
@@ -191,7 +208,8 @@ export class InstagramAndroidWorker {
           'Post prepared up to the final Share screen; publish approval not granted, Share was not pressed',
           result, evidence);
         this.activity(account.workspaceId, account.id, jobId, 'prepare', 'ready-for-real-post', {
-          detectedUsername: detected, captionVerified: true, shareSelector: prepared.shareSelector, shareInvocationCount: 0,
+          detectedUsername: detected, captionVerified: result.captionVerified, captionReadable: result.captionReadable,
+          shareSelector: prepared.shareSelector, shareInvocationCount: 0,
         });
         return { status: 'READY_FOR_REAL_POST', result };
       }
@@ -213,7 +231,7 @@ export class InstagramAndroidWorker {
 
       // 7. Verify the result — the only source of SUCCESS.
       let verification: { published: boolean | null; detail?: string };
-      try { verification = await this.adapter.verifyPublished(crossedAt); }
+      try { verification = await this.adapter.verifyPublished(crossedAt, { postCountBefore, caption: job.caption, username: detected }); }
       catch (error: any) { verification = { published: null, detail: `verification failed: ${error.message}` }; }
       const evidence = await this.evidence(job, 'publish-result');
       const result = { publishBoundaryAt: crossedAt.toISOString(), detectedUsername: detected, evidence, verification: verification.detail || null };
@@ -222,6 +240,11 @@ export class InstagramAndroidWorker {
         const reason = shareError ? `Share press reported an error but publication was confirmed: ${shareError.message}` : undefined;
         await this.finish(jobId, 'COMPLETED', 'SUCCESS', reason, result, evidence);
         this.activity(account.workspaceId, account.id, jobId, 'publish', 'success', { publishBoundaryAt: crossedAt.toISOString() });
+        // A person does not close the app the second a post goes up: stay on the feed a little.
+        if (pace && this.adapter.browseFeed) {
+          const linger = await this.adapter.browseFeed({ durationMs: randomIn(pace.lingerMs, this.random) }).catch(() => null);
+          if (linger) this.activity(account.workspaceId, account.id, jobId, 'linger', 'completed', { seconds: Math.round(linger.ms / 1000), swipes: linger.swipes });
+        }
         return { status: 'COMPLETED', result };
       }
       if (verification.published === false) {
@@ -269,6 +292,7 @@ export class InstagramAndroidWorker {
       return this.failBeforeShare(job, error?.message || String(error));
     } finally {
       if (staged) await this.media.cleanup(this.serial, jobId, staged.remote).catch(() => undefined);
+      await this.adapter.endSession?.().catch(() => undefined);
     }
   }
 
