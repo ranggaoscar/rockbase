@@ -355,7 +355,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   async switchAccount(username: string): Promise<boolean> {
     const target = username.replace(/^@/, '').toLowerCase();
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isProfileScreen(nodes)) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
@@ -366,7 +366,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await this.tapNode(title, 'open account switcher');
     for (let page = 0; page < 12; page++) {
       await delay(1200);
-      const sheet = await this.transport.dumpHierarchy();
+      const sheet = await this.dump();
       const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
       if (classifyScreen(sheet) !== 'SWITCHER') throw new InstagramScreenExpectationError('Account switcher did not open');
       const row = sheet.filter((n) => n.clickable && n.bounds.y2 > n.bounds.y1)
@@ -409,7 +409,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   /** Dump the current Android UI hierarchy through uiautomator (app-agnostic, used by inspection). */
   async dumpHierarchy(): Promise<UiNode[]> {
-    return this.transport.dumpHierarchy();
+    return this.dump();
   }
 
   async ensureInstagramForeground(): Promise<void> {
@@ -443,7 +443,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    * requires two independent strings before it is trusted. Anything else is UNKNOWN — never "OK".
    */
   async detectSecurityState(): Promise<InstagramSecurityState> {
-    const nodes = await this.transport.dumpHierarchy();
+    const nodes = await this.dump();
     const texts = nodes.map((n) => n.text.toLowerCase());
     const signals = [
       texts.some((t) => t.includes('username, email or mobile number')),
@@ -457,7 +457,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   async readActiveUsername(): Promise<string | null> {
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isProfileScreen(nodes)) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
@@ -468,7 +468,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   async openCreatePost(): Promise<void> {
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isProfileScreen(nodes)) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open, cannot reach Create Post');
@@ -500,7 +500,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (initial.length > 1) {
       throw new InstagramScreenExpectationError(`refusing to continue: ${initial.length} images are already selected (single-image post expected)`);
     }
-    const matches = async () => this.tiles(await this.transport.dumpHierarchy()).filter((t) => {
+    const matches = async () => this.tiles(await this.dump()).filter((t) => {
       const at = parseTileCreatedAt(t.contentDesc);
       return at !== null && Math.abs(at - fileMinutes) <= 2;
     });
@@ -538,7 +538,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       if (problem) throw new InstagramScreenExpectationError(`the caption cannot be typed on the device: ${problem}`);
     }
     if (lines.length > 1 && !this.transport.pressEnter) throw new InstagramScreenExpectationError('multi-line captions need an Enter key on this transport');
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isGalleryScreen(nodes)) {
       throw new InstagramScreenExpectationError('caption entry started from an unexpected screen: the picker with a selected image was expected');
     }
@@ -570,7 +570,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       if (i < lines.length - 1) { await this.transport.pressEnter!(); await this.clock.sleep(500); }
     }
     await delay(1200);
-    nodes = await this.transport.dumpHierarchy();
+    nodes = await this.dump();
     const done = this.find(nodes, { resourceId: INSTAGRAM_ID.captionDone });
     if (done.length === 1) {
       // 458: "Selesai" closes the caption editor (it is not Share).
@@ -591,14 +591,14 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   async reachPublishBoundary(): Promise<void> {
-    const nodes = await this.dismissInformationalSheet(await this.transport.dumpHierarchy());
+    const nodes = await this.dismissInformationalSheet(await this.dump());
     if (!this.isCaptionScreen(nodes) || this.isCaptionEditing(nodes)) {
       throw new InstagramScreenExpectationError('the final Share screen is not the expected "New post" screen');
     }
   }
 
   async verifyPreparedState(expected: { caption: string }): Promise<InstagramPreparedState> {
-    const nodes = await this.dismissInformationalSheet(await this.transport.dumpHierarchy());
+    const nodes = await this.dismissInformationalSheet(await this.dump());
     const share = this.find(nodes, { resourceId: INSTAGRAM_ID.shareButton, contentDesc: IG_TEXT.share })[0] || null;
     const title = this.find(nodes, { resourceId: INSTAGRAM_ID.screenTitle })[0];
     const legacy = this.find(nodes, { resourceId: INSTAGRAM_ID.captionField }).length === 1;
@@ -632,7 +632,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   async pressShare(): Promise<void> {
     if (process.env.ANDROID_PUBLISH_APPROVED !== 'true') throw new InstagramPublishNotApprovedError();
-    const nodes = await this.dismissInformationalSheet(await this.transport.dumpHierarchy());
+    const nodes = await this.dismissInformationalSheet(await this.dump());
     if (!this.isCaptionScreen(nodes) || this.isCaptionEditing(nodes)) {
       throw new InstagramScreenExpectationError('Share refused: the device is not on the final "New post" screen');
     }
@@ -652,7 +652,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     // until the sheet is answered. Always decline ("Lain kali"); never the cross-post button.
     for (let attempt = 0; attempt < 3; attempt++) {
       let after: UiNode[];
-      try { after = await this.transport.dumpHierarchy(); } catch (error) {
+      try { after = await this.dump(); } catch (error) {
         if (error instanceof UiDumpUnavailableError) { await delay(1500); continue; }
         throw error;
       }
@@ -695,7 +695,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     while (this.clock.now() < deadline) {
       await this.clock.sleep(10_000);
       let nodes: UiNode[];
-      try { nodes = await this.transport.dumpHierarchy(); } catch (error) {
+      try { nodes = await this.dump(); } catch (error) {
         if (error instanceof UiDumpUnavailableError) continue; // upload progress keeps the UI busy
         throw error;
       }
@@ -705,7 +705,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
         const tab = this.find(nodes, { resourceId: INSTAGRAM_ID.profileTab });
         if (tab.length !== 1) continue;
         await this.tapNode(tab[0], 'open own profile');
-        try { nodes = await this.transport.dumpHierarchy(); } catch { continue; }
+        try { nodes = await this.dump(); } catch { continue; }
         if (!this.isProfileScreen(nodes)) continue;
       }
       last = parsePostCount(this.find(nodes, { resourceId: INSTAGRAM_ID.postCountValue })[0]?.text);
@@ -720,7 +720,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   /** Read the own profile's post counter (navigates to the own profile, read-only). */
   async readPostCount(): Promise<number | null> {
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isProfileScreen(nodes)) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
@@ -736,7 +736,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   async browseFeed(options: { durationMs: number; random?: () => number }): Promise<{ swipes: number; ms: number }> {
     const rnd = options.random ?? Math.random;
     if (!this.transport.swipe) throw new InstagramScreenExpectationError('feed browsing needs a swipe-capable transport');
-    let nodes = await this.transport.dumpHierarchy();
+    let nodes = await this.dump();
     if (!this.isFeedScreen(nodes)) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.feedTab }, 'Home tab'), 'open the home feed');
       nodes = await this.waitForScreen((n) => this.isFeedScreen(n), 'the home feed did not open');
@@ -760,7 +760,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     }
     // Leave the tab bar reachable for the next step (a swipe can land inside a full-screen viewer).
     for (let i = 0; i < 2; i++) {
-      if (this.find(await this.transport.dumpHierarchy(), { resourceId: INSTAGRAM_ID.profileTab }).length === 1) break;
+      if (this.find(await this.dump(), { resourceId: INSTAGRAM_ID.profileTab }).length === 1) break;
       await this.transport.pressBack();
       await this.clock.sleep(1200);
     }
@@ -770,7 +770,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   /** Leave any creation screen without posting, choosing "start over" on the discard dialog. */
   async discardDraft(): Promise<boolean> {
     for (let i = 0; i < 8; i++) {
-      const nodes = await this.transport.dumpHierarchy();
+      const nodes = await this.dump();
       if (this.find(nodes, { resourceId: INSTAGRAM_ID.profileTab }).length === 1 && !this.isCaptionScreen(nodes)
         && !this.isGalleryScreen(nodes) && !this.isEditorScreen(nodes)) return true;
       const discard = this.find(nodes, { resourceId: INSTAGRAM_ID.alertPrimary, text: IG_TEXT.discardDraft })[0];
@@ -858,12 +858,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   /** Compare the newest grid post's caption with the approved one (read-only; Back afterwards). */
   private async newestCaptionMatches(caption?: string, username?: string): Promise<string> {
     if (!caption || !username) return 'caption not checked';
-    const nodes = await this.transport.dumpHierarchy();
+    const nodes = await this.dump();
     const tiles = this.find(nodes, { resourceId: INSTAGRAM_ID.gridTile }).filter((n) => n.bounds.y2 > n.bounds.y1)
       .sort((a, b) => a.bounds.y1 - b.bounds.y1 || a.bounds.x1 - b.bounds.x1);
     if (!tiles.length) return 'caption not checked (no grid tile visible)';
     await this.tapNode(tiles[0], 'open the newest post');
-    const detail = await this.transport.dumpHierarchy();
+    const detail = await this.dump();
     await this.transport.pressBack();
     const squash = (v: string) => v.replace(/\s+/g, ' ').trim().toLowerCase();
     const prefix = `${username.toLowerCase()} `;
@@ -948,6 +948,30 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await delay(1500);
   }
 
+  /**
+   * Every screen read goes through here. Instagram drops account promos on top of any screen
+   * ("Selesaikan penyiapan akun Anda" → Lanjutkan / Lain kali, igds_headline_* sheet), most often right
+   * after switching accounts. They are declined with their own "Lain kali" button and the screen is
+   * read again. Only a sheet whose secondary label is a known "not now" text is touched, and never on
+   * the post-creation screens.
+   */
+  private async dump(): Promise<UiNode[]> {
+    let nodes = await this.transport.dumpHierarchy();
+    for (let i = 0; i < 3; i++) {
+      const secondary = nodes.filter((n) => n.resourceId.endsWith('igds_headline_secondary_action_text_button'));
+      const primary = nodes.some((n) => n.resourceId.endsWith('igds_headline_primary_action_button'));
+      if (secondary.length !== 1 || !primary || this.isCaptionScreen(nodes) || this.isGalleryScreen(nodes)) return nodes;
+      const box = secondary[0].bounds;
+      const label = nodes.slice(nodes.indexOf(secondary[0])).find((n) => n.text
+        && box.x1 <= n.bounds.x1 && n.bounds.x2 <= box.x2 && box.y1 <= n.bounds.y1 && n.bounds.y2 <= box.y2);
+      if (!label || !NOT_NOW.test(label.text.trim())) return nodes;
+      await this.tapNode(secondary[0], 'decline the Instagram promo sheet (Lain kali)');
+      await delay(1500);
+      nodes = await this.transport.dumpHierarchy();
+    }
+    return nodes;
+  }
+
   private async waitForScreen(
     predicate: (nodes: UiNode[]) => boolean,
     failure: string,
@@ -956,7 +980,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     let busy = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let nodes: UiNode[] | null = null;
-      try { nodes = await this.transport.dumpHierarchy(); } catch (error) {
+      try { nodes = await this.dump(); } catch (error) {
         if (!(error instanceof UiDumpUnavailableError)) throw error;
         busy++;
       }

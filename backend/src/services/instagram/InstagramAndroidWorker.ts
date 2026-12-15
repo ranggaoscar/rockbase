@@ -126,10 +126,11 @@ export class InstagramAndroidWorker {
       // A phone slot can hold several accounts: switch to the job's account through Instagram's own
       // account switcher, then read the identity again. Only an exact title match counts.
       if (normalized(detected) !== normalized(expected) && this.adapter.switchAccount) {
-        const switched = await this.adapter.switchAccount(expected).catch(() => false);
+        let switchError: string | null = null;
+        const switched = await this.adapter.switchAccount(expected).catch((e: unknown) => { switchError = e instanceof Error ? e.message : String(e); return false; });
         const reread = switched ? await this.adapter.readActiveUsername() : null;
         if (reread) detected = reread.replace(/^@/, '');
-        this.activity(account.workspaceId, account.id, jobId, 'switch-account', switched ? 'completed' : 'not-found', { from: detectedRaw, to: expected, now: detected });
+        this.activity(account.workspaceId, account.id, jobId, 'switch-account', switched ? 'completed' : 'not-found', { from: detectedRaw, to: expected, now: detected, error: switchError });
       }
       if (normalized(detected) !== normalized(expected)) {
         const error = new InstagramIdentityMismatchError(detected, expected);

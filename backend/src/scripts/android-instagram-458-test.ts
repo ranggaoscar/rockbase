@@ -110,6 +110,13 @@ async function main() {
   }
   console.log('PASS classification: profile, picker, quick editor, caption screen and feed of 458 are known surfaces');
 
+  // "Selesaikan penyiapan akun Anda" (after an account switch) is declined with its own "Lain kali".
+  const promo = new Fake458Transport(['promo-account-setup.xml', 'own-profile-u0.xml']);
+  assert.equal(await new AdbInstagramUiAdapter('423e3dda', promo, 0, fakeClock()).detectSecurityState(), 'OK');
+  assert.equal(promo.taps.length, 1, 'one tap: Lain kali');
+  assert.ok(near(promo.taps[0], { x: 540, y: 2099 }), `Lain kali, never Lanjutkan ${JSON.stringify(promo.taps[0])}`);
+  console.log('PASS promo: account-setup sheet declined with Lain kali, then the screen is read again');
+
   // ── full preparation walk on 458 ──
   const flow = ['own-profile-u0.xml', 'create-03-sheet.xml', 'create-05-gallery-staged.xml', 'create-06c-editor.xml',
     'create-07-caption.xml', 'create-08c-caption.xml', 'create-09-caption-editor.xml', 'create-08c-caption.xml'];
