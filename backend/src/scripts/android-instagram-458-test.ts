@@ -157,6 +157,12 @@ async function main() {
     await new AdbInstagramUiAdapter('423e3dda', share).pressShare();
     assert.equal(share.taps.length, 1, 'Share is tapped exactly once');
     assert.ok(near(share.taps[0], { x: 540, y: 2209 }, 4), `Bagikan tapped inside the painted button ${JSON.stringify(share.taps[0])}`);
+    // Share answered by the WhatsApp cross-post sheet: decline with "Lain kali", never "Ya, lanjutkan".
+    const upsell = new Fake458Transport(['create-08c-caption.xml', 'share-whatsapp-upsell.xml', 'feed-u0.xml'], frame([SHARE_PILL]));
+    await new AdbInstagramUiAdapter('423e3dda', upsell).pressShare();
+    assert.equal(upsell.taps.length, 2, `Share + Lain kali only: ${JSON.stringify(upsell.taps)}`);
+    assert.ok(near(upsell.taps[1], { x: 540, y: 2108 }), `Lain kali tapped ${JSON.stringify(upsell.taps[1])}`);
+    assert.ok(!upsell.taps.some((p) => p.y >= 1904 && p.y <= 2025), '"Ya, lanjutkan" (cross-post) is never tapped');
     const clipped = new Fake458Transport(['create-08c-caption.xml'], frame([]));
     await assert.rejects(new AdbInstagramUiAdapter('423e3dda', clipped).pressShare(), /clipped/);
     assert.equal(clipped.taps.length, 0, 'a clipped Share with no painted button is never tapped');
@@ -164,7 +170,7 @@ async function main() {
     await assert.rejects(new AdbInstagramUiAdapter('423e3dda', editing).pressShare(), /not on the final/);
     assert.equal(editing.taps.length, 0);
   } finally { delete process.env.ANDROID_PUBLISH_APPROVED; }
-  console.log('PASS Share: refused without approval, refused mid-edit or clipped, otherwise exactly one tap inside Bagikan');
+  console.log('PASS Share: refused without approval, refused mid-edit or clipped, otherwise exactly one tap inside Bagikan; WhatsApp cross-post sheet declined');
 
   // ── publication check ──
   const verify = new Fake458Transport(['own-profile-u0.xml', 'post-detail.xml', 'own-profile-u0.xml']);

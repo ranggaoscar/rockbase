@@ -230,6 +230,9 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
 
 export interface RawScreen { width: number; height: number; rgba: Buffer }
 
+/** Labels of "not now" buttons on Instagram's own upsell sheets. */
+const NOT_NOW = /^(Lain kali|Nanti saja|Bukan sekarang|Not now|Later|Maybe later)$/i;
+
 /** uiautomator could not capture the screen (typically: the UI never went idle). Never a stale read. */
 export class UiDumpUnavailableError extends Error {
   constructor(detail: string) {
@@ -645,6 +648,39 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     }
     await this.transport.tap(target.x, target.y);
     await delay(1500);
+    // 458 may answer Share with "Bagikan ke status WhatsApp juga?" and wait there: the post is NOT sent
+    // until the sheet is answered. Always decline ("Lain kali"); never the cross-post button.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let after: UiNode[];
+      try { after = await this.transport.dumpHierarchy(); } catch (error) {
+        if (error instanceof UiDumpUnavailableError) { await delay(1500); continue; }
+        throw error;
+      }
+      if (await this.declineCrossPostUpsell(after)) return;
+      if (!this.isCaptionScreen(after)) return; // Instagram moved on: upload started
+      await delay(1500);
+    }
+  }
+
+  /**
+   * Instagram's cross-post upsell ("Bagikan ke status WhatsApp juga?" / "Share to WhatsApp status too?")
+   * is a bottom sheet with a primary "Ya, lanjutkan" and a secondary "Lain kali". Tap only the
+   * secondary button, and only when its label is a known "not now" text. Returns true when declined.
+   */
+  private async declineCrossPostUpsell(nodes: UiNode[]): Promise<boolean> {
+    const secondary = nodes.filter((n) => n.resourceId.endsWith('upsell_bottom_sheet_secondary_button'));
+    if (secondary.length !== 1) return false;
+    // The label is the button's own child: it follows the button in dump order (the screen behind the
+    // sheet precedes it and can overlap the same rectangle).
+    const box = secondary[0].bounds;
+    const label = nodes.slice(nodes.indexOf(secondary[0]) + 1).find((n) => n.text
+      && box.x1 <= n.bounds.x1 && n.bounds.x2 <= box.x2 && box.y1 <= n.bounds.y1 && n.bounds.y2 <= box.y2);
+    if (!label || !NOT_NOW.test(label.text.trim())) {
+      throw new InstagramScreenExpectationError(`a cross-post sheet is open but its decline button is not recognised (${JSON.stringify(label?.text ?? '')}); review the device`);
+    }
+    await this.tapNode(secondary[0], 'decline the cross-post sheet (Lain kali)');
+    await delay(1500);
+    return true;
   }
 
   /**
@@ -663,6 +699,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
         if (error instanceof UiDumpUnavailableError) continue; // upload progress keeps the UI busy
         throw error;
       }
+      if (await this.declineCrossPostUpsell(nodes)) continue; // a late cross-post sheet holds the upload
       if (this.isCaptionScreen(nodes) && !this.isCaptionEditing(nodes)) continue; // still sharing
       if (!this.isProfileScreen(nodes)) {
         const tab = this.find(nodes, { resourceId: INSTAGRAM_ID.profileTab });
