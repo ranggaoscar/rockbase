@@ -1,0 +1,6 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/action_sheet_header_text_view" class="android.widget.TextView" text="Simpan draf?" content-desc="" clickable="false" enabled="true" bounds="[44,1686][1036,1739]"/>
+<node resource-id="com.instagram.android:id/action_sheet_row_text_view" class="android.widget.Button" text="Mulai dari awal" content-desc="" clickable="true" enabled="true" bounds="[0,1838][1080,1969]"/>
+<node resource-id="com.instagram.android:id/action_sheet_row_text_view" class="android.widget.Button" text="Simpan draf" content-desc="" clickable="true" enabled="true" bounds="[0,1969][1080,2100]"/>
+<node resource-id="com.instagram.android:id/action_sheet_row_text_view" class="android.widget.Button" text="Teruskan mengedit" content-desc="" clickable="true" enabled="true" bounds="[0,2100][1080,2168]"/>
+</hierarchy>

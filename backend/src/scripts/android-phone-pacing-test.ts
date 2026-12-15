@@ -3,7 +3,7 @@
  *
  *  1. Pure: planPhoneQueue / decidePacing for the three paces, active hours and daily limits.
  *  2. Scheduler gate on a scratch DB: future slot → WAITING with retryAt, daily limit → SKIPPED,
- *     pause after the previous account on the same phone, unpaced jobs untouched.
+ pause after the previous account, daily limit even without pacing.
  *  3. Worker: a paced job scrolls the feed before building the post and after a confirmed post;
  *     an unpaced job does not. Scripted adapter, no device.
  *
@@ -57,7 +57,7 @@ function pureTests() {
   assert.ok(night.action === 'wait' && night.until.getTime() === wib(8, 0, 16).getTime(), 'until 08:00 WIB next day');
   const slot = decidePacing({ ...base, now: wib(10), notBefore: wib(10, 20) });
   assert.ok(slot.action === 'wait' && slot.until.getTime() === wib(10, 20).getTime() && /10:20 WIB/.test(slot.reason));
-  assert.equal(decidePacing({ ...base, now: wib(10), accountPostsToday: 3 }).action, 'skip', 'third post of the day is the last one');
+  assert.equal(decidePacing({ ...base, now: wib(10), accountPostsToday: 1 }).action, 'skip', 'one attempt per day');
   const gap = gapForJob('job-a', pace);
   assert.equal(gap, gapForJob('job-a', pace), 'a waiting job keeps its pause (no re-roll)');
   assert.ok(gap >= pace.gapMs[0] && gap <= pace.gapMs[1]);
@@ -66,7 +66,7 @@ function pureTests() {
   const spacing = decidePacing({ ...base, now: wib(10), lastSessionEndAt: new Date(wib(10).getTime() - 10 * MIN), lastPublishAt: new Date(wib(10).getTime() - MIN) });
   assert.ok(spacing.action === 'wait' && spacing.until.getTime() === wib(10).getTime() - MIN + MIN_POST_SPACING_MS, 'hard floor between two posts from one phone');
   assert.equal(wibDayStart(wib(0, 30)).getTime(), wib(0, 0).getTime(), 'WIB day boundary is 00:00 WIB');
-  console.log('PASS gate: active hours, scheduled slot, 3/day limit, stable per-job pause, 4-minute floor between posts');
+  console.log('PASS gate: active hours, scheduled slot, 1/day limit, stable per-job pause, 4-minute floor between posts');
 }
 
 // ── DB-backed: scheduler gate + worker session ──
@@ -110,13 +110,15 @@ async function schedulerTests() {
   assert.equal((await prisma.androidJob.findUnique({ where: { id: future.id } }))!.status, 'QUEUED', 'a waiting job stays queued');
 
   const b = await account('pace_b');
-  for (let i = 0; i < 3; i++) await job(b.id, `done-${i}`, { status: 'COMPLETED', publishBoundaryAt: new Date(Math.max(wibDayStart(now).getTime() + 1000, now.getTime() - (i + 1) * 1000)), startedAt: new Date(now.getTime() - 2 * MIN), finishedAt: new Date(now.getTime() - 2 * MIN) });
-  const fourth = await job(b.id, 'fourth', { pace: 'cepat' });
-  const limited = await scheduler.run(fourth.id);
+  await job(b.id, 'uncertain', { status: 'AMBIGUOUS', publishBoundaryAt: new Date(Math.max(wibDayStart(now).getTime() + 1000, now.getTime() - 1000)), startedAt: new Date(now.getTime() - 2 * MIN), finishedAt: new Date(now.getTime() - 2 * MIN) });
+  const secondToday = await job(b.id, 'secondToday', { pace: 'cepat' });
+  const limited = await scheduler.run(secondToday.id);
   assert.equal(limited.status, 'SKIPPED');
   assert.match(limited.reason || '', /Daily limit reached/);
-  assert.equal((await prisma.androidJob.findUnique({ where: { id: fourth.id } }))!.status, 'SKIPPED');
+  assert.equal((await prisma.androidJob.findUnique({ where: { id: secondToday.id } }))!.status, 'SKIPPED');
 
+  const unpacedRepeat = await job(b.id, 'unpaced-repeat');
+  assert.equal((await scheduler.run(unpacedRepeat.id)).status, 'SKIPPED');
   if (inWindow) {
     const c = await account('pace_c');
     const next = await job(c.id, 'next', { pace: 'cepat' });
@@ -132,12 +134,12 @@ async function schedulerTests() {
   }
   assert.ok(!calls.length, `paced gates never touch the device (${calls.join(',')})`);
 
-  // Unpaced jobs (operator drafts, older callers) keep their old behaviour: no pacing gate at all.
+  // Unpaced jobs (operator drafts, older callers) keep their old behaviour: no delay for the first attempt.
   const d = await account('pace_d');
   const unpaced = await job(d.id, 'unpaced');
   await scheduler.run(unpaced.id).catch(() => undefined);
   assert.ok(calls.includes('resolveSerial'), 'an unpaced job goes straight to the device path');
-  console.log(`PASS scheduler: future slot waits with retryAt, 4th post today skipped, pause after previous account (${inWindow ? 'in' : 'outside'} active hours), unpaced jobs unchanged`);
+  console.log(`PASS scheduler: future slot waits with retryAt, second attempt today skipped, pause after previous account (${inWindow ? 'in' : 'outside'} active hours), unpaced jobs still respect the cap`);
 }
 
 class SessionAdapter implements InstagramUiAdapter {
@@ -179,7 +181,8 @@ async function workerTests() {
     const logs = await prisma.activityLog.findMany({ where: { entityId: paced.id }, select: { action: true, status: true } });
     assert.ok(logs.some((l) => l.action === 'warmup') && logs.some((l) => l.action === 'linger'), 'warm-up and linger are logged');
 
-    const plain = await job(a.id, 'plain');
+    await reset();
+    const plain = await job((await account('session_user')).id, 'plain');
     const quiet = new SessionAdapter();
     const second = await new InstagramAndroidWorker(prisma, quiet, 'emulator-5554', media as any).run(plain.id);
     assert.equal(second.status, 'COMPLETED', second.reason);

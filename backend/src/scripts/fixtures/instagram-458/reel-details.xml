@@ -1,0 +1,7 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,102][1080,2168]"/>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,1046][1080,2168]"/>
+<node resource-id="com.instagram.android:id/clips_download_privacy_nux_title" class="android.widget.TextView" text="Orang lain sekarang dapat mengunduh dan membagikan reel Anda" content-desc="" clickable="false" enabled="true" bounds="[132,1550][948,1728]"/>
+<node resource-id="com.instagram.android:id/clips_download_privacy_nux_button" class="android.widget.Button" text="" content-desc="Lanjutkan" clickable="true" enabled="true" bounds="[44,1984][1036,2105]"/>
+<node resource-id="com.instagram.android:id/clips_download_privacy_nux_link" class="android.widget.FrameLayout" text="" content-desc="Kelola pengaturan" clickable="true" enabled="true" bounds="[44,2105][1036,2168]"/>
+</hierarchy>

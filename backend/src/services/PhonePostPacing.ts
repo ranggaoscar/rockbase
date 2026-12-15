@@ -9,10 +9,10 @@
  *   normal : 3–8 min                         → roughly every 8–13 min
  *   santai : 10–20 min                       → roughly every 15–25 min
  *
- * Hard floors regardless of pace: 08:00–22:00 WIB, at most N posts per account per WIB day, and never
+ * One Share attempt per account per WIB day. Paced jobs additionally run 08:00–22:00 WIB with no
  * two publications from the same phone less than MIN_POST_SPACING_MS apart.
  */
-import { HUMAN_CONFIG, resolveActiveWindow } from '../config/pacing';
+import { resolveActiveWindow } from '../config/pacing';
 
 export type PhonePace = 'cepat' | 'normal' | 'santai';
 type Range = readonly [number, number];
@@ -99,7 +99,6 @@ export interface PacingFacts {
   lastPublishAt: Date | null;
   /** Publications by this account since 00:00 WIB. */
   accountPostsToday: number;
-  maxPerAccountPerDay?: number;
 }
 
 export type PacingDecision =
@@ -111,9 +110,9 @@ const wib = (at: Date) => new Date(at.getTime() + WIB_OFFSET_MS).toISOString().s
 
 /** Run-time gate for a paced phone post. Pure: every input is a fact read from the database. */
 export function decidePacing(facts: PacingFacts): PacingDecision {
-  const cap = facts.maxPerAccountPerDay ?? HUMAN_CONFIG.maxPerAccountPerDay;
+  const cap = 1;
   if (facts.accountPostsToday >= cap) {
-    return { action: 'skip', reason: `Daily limit reached: this account already posted ${facts.accountPostsToday}× today (max ${cap})` };
+    return { action: 'skip', reason: `Daily limit reached: this account already attempted Share ${facts.accountPostsToday}× today (max ${cap})` };
   }
   const window = resolveActiveWindow(facts.now);
   if (!window.within) return { action: 'wait', until: window.nextStart, reason: `Outside active hours (08:00–22:00 WIB); next window ${wib(window.nextStart)} WIB` };

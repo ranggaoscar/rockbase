@@ -89,8 +89,23 @@ async function main() {
     assert.equal((await prisma.androidDevice.findUniqueOrThrow({ where: { id: devices[1].id } })).status, 'ATTENTION');
     assert.equal((await prisma.androidJob.findUniqueOrThrow({ where: { id: interruptedJob.id } })).status, 'INTERRUPTED');
     assert.equal(await stale.release(), false, 'old owner cannot release recovered lease');
-    await androidDevices.stop(devices[1].id);
     await assert.rejects(() => scheduler.submit('not-an-account'), /Account not found/);
+    for (const [status, expected] of [['PUBLISHING', 'AMBIGUOUS'], ['READY_TO_PUBLISH', 'INTERRUPTED'], ['PAUSED', 'PAUSED']]) {
+      const deviceId = devices[1].id;
+      const publishBoundaryAt = status === 'PUBLISHING' ? new Date() : null;
+      const item = await prisma.androidJob.create({ data: { deviceId, accountId: accounts[1].id,
+        type: 'ANDROID_IMAGE_POST', status, approvedAt: new Date(), publishBoundaryAt } });
+      await prisma.androidDevice.update({ where: { id: deviceId }, data: { status: 'BUSY', leaseOwner: 'expired',
+        leaseJobId: item.id, leaseExpiresAt: new Date(0) } });
+      assert.equal(await leaseService.recoverStale(), 1);
+      const recovered = await prisma.androidJob.findUniqueOrThrow({ where: { id: item.id } });
+      assert.equal(recovered.status, expected, `expired lease at ${status}`);
+      assert.deepEqual(recovered.publishBoundaryAt, publishBoundaryAt);
+      assert.equal((await scheduler.run(item.id)).status, 'SKIPPED');
+      assert.equal(await leaseService.recoverStale(), 0);
+    }
+    console.log('PASS expired lease: post-boundary uncertainty, pre-Share interruption, pause preserved');
+    await androidDevices.stop(devices[1].id);
 
     await prisma.androidDevice.update({ where: { id: devices[2].id }, data: { enabled: false } });
     await assert.rejects(() => scheduler.submit(accounts[2].id), /disabled/);

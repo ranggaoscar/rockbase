@@ -318,11 +318,13 @@ All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
 | POST | `/internal/hermes/phones/register` | `{ serial, name? }` → 201. First registration of a plugged-in phone; a phone that already carries a RockBase identity (registered on another PC) is adopted, not overwritten. `409` when already registered here. |
 | GET | `/internal/hermes/phones` | Phones, status, `busy`, accounts seen by the last scan, accounts mapped to each phone (`slot`: Utama / Dual app) and `publishApproved`. |
 | GET | `/internal/hermes/phones/:id/accounts` | Scan inventory per app slot: `rockbase` match (engine/health) or new, `missing` when no longer seen. Includes live `scan` progress. |
-| POST | `/internal/hermes/phones/:id/scan` | Start a read-only account scan (202). Poll `/accounts` until `scan.state` is `done` or `failed`. Never switches the active account. |
+| POST | `/internal/hermes/phones/:id/scan` | Start a read-only account scan (202). Poll `/accounts` until `scan.state` is `done` or `failed`. Never switches the active account. A `failed` scan with `partial:true` preserves previous unseen entries. Read `scan.slots[].reason`; do not map all until a complete scan. |
 | POST | `/internal/hermes/phones/:id/map` | `{ "usernames": [...] }` or `{ "all": true }`. Existing accounts move to the phone (browser cookies kept), unknown ones are created. Each outcome is `mapped`, `created`, `already` or `skipped` with a reason. |
-| POST | `/internal/hermes/phone-posts/batch` | **Preferred.** `{ batchKey, pace?, startAt?, shuffle?, posts: [{ accountId, caption, media }] }` → 202 with the plan (planned start per account, WIB). Validated whole: one bad item refuses the batch and nothing is queued. Same `batchKey` returns the existing batch. `warnings` flags identical captions/images across accounts. |
-| GET | `/internal/hermes/phone-batches/:batchKey` | Plan + live status per account (`counts`, `plan[].status`, `reason`, `plannedStartWib`, `publishedAt`). |
-| POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg", idempotencyKey, pace? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
+| POST | `/internal/hermes/phone-posts/batch` | **Preferred.** `{ batchKey, pace?, startAt?, shuffle?, allowPartial?, posts: [{ accountId, caption, media }] }` → 202 with the plan (`mediaKind`: `PHOTO` or `REEL`, planned start per account, WIB). 1–50 items. Atomic by default. With `allowPartial:true` only valid rows queue; inspect `rejected[]` (zero-based index, accountId, error). If none qualify, HTTP 400. Same `batchKey` returns the existing batch. `warnings` flags identical captions/images across accounts. |
+| GET | `/internal/hermes/phone-batches/:batchKey` | Plan + live status per account (`counts`, `plan[].status`, `reason`, `plannedStartWib`, `publishBoundaryAt`, `publishedAt`) and `rejected[]`. `publishedAt` reports the attempt time only on `COMPLETED`, not an Instagram timestamp. |
+| POST | `/internal/hermes/phone-batches/:batchKey/pause` | Durable: queued → `PAUSED`. In-flight preparation stops at a checkpoint, `NEEDS_ATTENTION` (`BATCH_PAUSED`). Inspect any draft. Cannot recall a Share whose boundary was already crossed. |
+| POST | `/internal/hermes/phone-batches/:batchKey/resume` | Only approved `PAUSED` rows without a boundary return to `QUEUED`. Existing deliveries or the periodic sweep pick them up. Check the returned counts. |
+| POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg|mp4", idempotencyKey, pace? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
 | GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `SKIPPED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, `PREPARATION_EXPIRED`, ...) with `notBefore`, `pace`, `batchId`. |
 
 Pacing (`pace`, default `PHONE_POST_PACE` or `cepat`). A phone does one account at a time:
@@ -333,31 +335,84 @@ Pacing (`pace`, default `PHONE_POST_PACE` or `cepat`). A phone does one account 
 | `normal` | 3–8 min | 8–13 min | ~1.5 h |
 | `santai` | 10–20 min | 15–25 min | ~3 h |
 
-Always on, whatever the pace: 08:00–22:00 WIB (later posts roll to the next morning), at most
-`POSTING_MAX_PER_ACCOUNT_PER_DAY` (3) per account per WIB day (the 4th is `SKIPPED`), and never two
-publications from one phone less than 4 minutes apart. Each session: open the account's app slot →
+All Android posts including `pace: "none"`: one Share attempt per RockBase account per WIB day.
+A crossed boundary counts even on `AMBIGUOUS`; never resubmit automatically. Browser settings are separate.
+Paced jobs: 08:00–22:00 WIB (later posts roll to the next morning), minimum 4 minutes between
+publication attempts on one phone. An unavailable enabled phone waits for READY; inspect ATTENTION manually. Each session: open the account's app slot →
 switch to the account → read-only scroll of the home feed (cepat 1–2 min; no likes, follows or taps on
-content) → build the post → Share once → confirm (post counter +1, caption compared on the newest
-post) → stay on the feed 20–45 s.
+content) → build the post → Share once → confirm (profile identity, counter +1 and caption prefix on the newest
+post; incomplete evidence stays ambiguous) → stay on the feed 20–45 s.
 
 Content rules the phone enforces:
 
-- `media`: one PNG/JPEG already in RockBase uploads (`/uploads/<file>`). Image posts only — no
-  video/Reels through phones yet.
+- `media`: one PNG/JPEG (up to 20 MiB) or vertical MP4 (up to 100 MiB, 1–90 s, H.264
+  yuv420p, optional AAC) directly in `/uploads/`. Mixed batches are accepted. Install `ffprobe`
+  on PATH for MP4. `mediaKind` is inferred; the existing job type and idempotency keys are unchanged.
+- **Reels are preparation-only**, including when photo publishing is approved. Tested layout:
+  Instagram 458 Indonesian, Redmi 1080×2400. An ambiguous video selection stops preparation.
+  The original-audio sheet has two publishing actions. Neither is selected. `NEEDS_ATTENTION`
+  with `REEL_AUDIO_REVIEW` is a manual decision, not a logout, retry or publication. On a verified
+  return to the same profile, `result.draftDiscarded` is true; the source file stays in uploads.
+  Otherwise check the phone before releasing it. Unknown screens are not permission to share.
 - `caption`: printable ASCII and line breaks, up to 2200 characters. **No emoji or accented letters**
   (the phone types through ADB key events); such a caption is refused with 400 before anything queues.
 - Give every account its own caption and image variant; identical content across accounts on one day
   is the strongest signal that accounts belong together.
+
+**Campaign Monitor** in Phones & Accounts uses the Windows Local Mode Admin API, not an internal
+Hermes token. `GET /api/android/devices/campaigns?key=<batchKey>` lists phone batches and returns
+the selected plan (newest by default). Totals count jobs, not admissions rejected before scheduling.
+The login filter reflects current account health, while a historical skip remains a skip. Schedule
+is earliest planned start (WIB), not publication time. The UI refreshes about every six seconds.
+`POST /api/android/devices/campaigns/:key/pause` requires JSON `{"confirm":"pause"}`. For `/resume`
+send `{"confirm":"resume","revision":"<selected.revision>"}`. A changed paused set or publish mode
+returns 409: read the current state and confirm again. Resume can release due approved photos;
+it does not grant approval, replay terminal work or start a stopped backend.
 
 Behaviour an agent can rely on:
 
 - A phone post runs only under the phone's device lease, so it never overlaps a scan, another job or
   operator control. The worker opens the account's app slot, switches to the account through
   Instagram's account switcher, and continues only when the profile title matches exactly.
-- With `ANDROID_PUBLISH_APPROVED` unset the job stops at `READY_FOR_REAL_POST` (post built, Share not
+  A scan lists candidates, not live session proofs. The worker checks the title again after the switch
+  and validates the Android slot and username immediately before Create. A recognized signed-out
+  dialog naming the target before Share records `SKIPPED` (`verificationResult: SECURITY_LOGIN_REQUIRED`)
+  and sets `androidHealth: LOGIN_REQUIRED`. Valid new single/batch requests for this account record
+  a terminal skip without queueing or reserving a time. Other valid accounts keep their slots.
+  A previously scanned profile absent from a complete scan of its assigned slot is skipped as
+  `ACCOUNT_MISSING` (Periksa sesi), not marked logged out. A never-scanned mapping is still invalid.
+  Invalid inputs still obey atomic validation. A non-attributable login wall on a shared slot is
+  `SLOT_LOGIN_REQUIRED` on the job only; unrelated accounts are not marked signed out.
+  In Phones & Accounts, sign in manually on the indicated phone and app slot, open that profile,
+  then use Verifikasi (`POST /api/accounts/:id/android/verify-identity`). A scan alone is not proof.
+  A matching profile restores eligibility for future requests only. Never replay a skipped job or
+  retry an uncertain Share. On an exact named switch logout, persist the skip first. Only a stable
+  Instagram notice on the leased phone and correct slot permits one Back. `result.logoutRecovery`
+  is `RESTORED` only for a clear return to the previous profile. `REVIEW_REQUIRED` holds that phone
+  in `ATTENTION`; other phones are independent. Close the notice manually, open an active profile in
+  that slot and choose **Sudah ditutup, cek HP**. This read-only screen check releases the phone,
+  not the login flag. Account verification is separate.
+- At worker startup and every 30 seconds, RockBase checks all pages of queued jobs for missing
+  Redis deliveries. It respects `notBefore`, skips unapproved posts and never restores a post
+  across the Share boundary. Waiting reuses the same delivery without consuming a retry.
+  A disconnected phone is probed again on its own turn (normally after 60 seconds) under its
+  lease, including identity verification. It does not need an open dashboard. `ATTENTION` and
+  `ERROR` still require review; jobs are never moved to a different phone.
+- If a worker loses its lease mid-operation, check the affected phone. Before Share the job is
+  `INTERRUPTED`; during publication or after crossing the boundary it is `AMBIGUOUS`. Neither
+  state triggers an automatic repost. A paused job remains paused.
+- Local regression only: `npm run test:android-phone-recovery` in `backend` on Windows requires
+  `ROCKBASE_MODE=local`, a fresh schema-only SQLite `DATABASE_URL` with `scratch` in the path,
+  `ANDROID_PUBLISH_APPROVED=false`, `ANDROID_DISPOSABLE_REDIS=true`, `REDIS_HOST=127.0.0.1` and
+  a dedicated empty Redis on `REDIS_PORT` above 20000. Use disposable instances only. The test
+  simulates USB and stops at a test composer; it exercises real queue and database state.
+- For photos with `ANDROID_PUBLISH_APPROVED` unset the job stops at `READY_FOR_REAL_POST` (post built, Share not
   pressed) and holds that phone up to `ANDROID_PREPARED_HOLD_MINUTES` (30) — so batches are meant for
   publish-approved RockBase. With it set, Share is pressed at most once per job; a confirmation that
   cannot be read ends `AMBIGUOUS` and is never retried automatically.
+- Setup prompts: only a verified optional `Lain kali` is eligible. For the Redmi setup sheet missing
+  from the hierarchy, verify two matching captures of the exact title and buttons; no coordinate
+  fallback on another layout. Unrecognized overlays require review. Do not accept WhatsApp sharing.
 - Supported Instagram UI: Indonesian (Instagram 458) and English (447), light mode, screen on and
   unlocked while plugged in. Anything unexpected ends `NEEDS_ATTENTION` with a screenshot; nothing is
   tapped blind. After an Instagram update, rehearse once without posting:

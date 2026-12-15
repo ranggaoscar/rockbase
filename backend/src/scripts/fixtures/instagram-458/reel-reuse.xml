@@ -1,0 +1,7 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,102][1080,2168]"/>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,393][1080,2168]"/>
+<node resource-id="com.instagram.android:id/igds_headline_emphasized_headline" class="android.widget.TextView" text="Cara baru menggunakan ulang" content-desc="" clickable="true" enabled="true" bounds="[88,787][992,955]"/>
+<node resource-id="com.instagram.android:id/bb_primary_action_container" class="android.widget.Button" text="" content-desc="Oke" clickable="true" enabled="true" bounds="[44,1909][1036,2030]"/>
+<node resource-id="com.instagram.android:id/bb_secondary_action" class="android.widget.FrameLayout" text="" content-desc="Kelola pengaturan" clickable="true" enabled="true" bounds="[44,2052][1036,2168]"/>
+</hierarchy>

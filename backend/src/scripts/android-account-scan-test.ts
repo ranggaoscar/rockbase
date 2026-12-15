@@ -23,6 +23,9 @@ for (const s of ['switcher-top-u0', 'switcher-end-u0', 'switcher-top-u999', 'swi
 const top0 = parseSwitcher(fx('switcher-top-u0'));
 assert.deepStrictEqual(top0.usernames.slice(0, 3), ['arnoldkawat', 'bambangpacul2025', 'anditeknologi']);
 assert.ok(!top0.usernames.some((u) => /Tutup|Komentar/.test(u)));
+const metaSettings = { ...fx('switcher-top-u0')[0], contentDesc: 'Buka pengaturan Akun Meta', text: '',
+  bounds: { x1: 0, y1: 2060, x2: 1080, y2: 2210 }, clickable: true };
+assert.equal(parseSwitcher([metaSettings]).reachedEnd, true, 'updated Meta settings footer');
 const end0 = parseSwitcher(fx('switcher-end-u0'));
 assert.ok(end0.reachedEnd && end0.usernames.includes('yanimarmer'));
 
@@ -57,7 +60,11 @@ class Replay implements ScanTransport {
 
   // A sheet that ignores the first Back gets exactly one retry, never a loop.
   const stuck = new Replay([fx('own-profile-u0'), fx('switcher-top-u0'), fx('switcher-end-u0')], 0);
-  await new InstagramAccountScanner(stuck, 0).scanSlot(0);
+  const stillOpen = await new InstagramAccountScanner(stuck, 0).scanSlot(0);
+  assert.equal(stillOpen.ok, false, 'stuck switcher cannot count as a complete scan');
+  const overlay = new Replay([fx('own-profile-u0'), fx('promo-u999')], 0);
+  const occluded = await new InstagramAccountScanner(overlay, 0).scanSlot(0);
+  assert.equal(occluded.ok, false, 'a blocked switcher is not a single-account inventory');
   assert.strictEqual(stuck.backs, 2);
 
   // 4. Wrong app in front → fail closed, no taps.

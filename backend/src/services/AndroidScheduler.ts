@@ -84,15 +84,29 @@ export class AndroidScheduler {
     const social = job.type === 'ANDROID_IMAGE_POST';
     if (account.executionEngine !== 'android' || !account.homeDeviceId || account.homeDeviceId !== job.deviceId || (social && account.androidHealth !== 'HEALTHY')) {
       const reason = social && account.androidHealth !== 'HEALTHY' ? `Account ${account.androidHealth}: ${account.androidHealthReason || 'operator review required'}` : 'Android account requires its original valid home device';
-      await this.prisma.androidJob.update({ where: { id: jobId }, data: { status: 'SKIPPED', reason, finishedAt: new Date() } });
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: job.status, publishBoundaryAt: null },
+        data: { status: 'SKIPPED', reason, finishedAt: new Date(),
+          verificationResult: social && account.androidHealth === 'LOGIN_REQUIRED' ? 'SECURITY_LOGIN_REQUIRED' : undefined } });
       return { status: 'SKIPPED', reason };
+    }
+    // A complete scan may have lost this exact profile since the job was queued.
+    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId,
+      androidUserId: account.androidUserId ?? 0, username: account.username.toLowerCase(), missingSince: { not: null } } })) {
+      const reason = `@${account.username} tidak terlihat saat scan. Periksa sesi di HP. Posting dilewati.`;
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED', publishBoundaryAt: null },
+        data: { status: 'SKIPPED', verificationResult: 'ACCOUNT_MISSING', reason, finishedAt: new Date() } });
+      return { status: 'SKIPPED', reason };
+    }
+    const phonePost = social && job.device.kind === 'PHYSICAL';
+    if (phonePost && job.device.enabled && ['ATTENTION', 'ERROR'].includes(job.device.status)) {
+      return this.wait(jobId, `Phone ${job.device.status}; waiting for READY`, new Date(Date.now() + 60_000));
     }
     if (!job.device.enabled || job.device.status === 'ATTENTION' || job.device.status === 'ERROR') {
       const reason = !job.device.enabled ? 'Home device disabled' : `Device ${job.device.status}: ${job.device.lastError || 'operator review required'}`;
-      await this.prisma.androidJob.update({ where: { id: jobId }, data: { status: 'SKIPPED', reason, finishedAt: new Date() } });
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: job.status }, data: { status: 'SKIPPED', reason, finishedAt: new Date() } });
       return { status: 'SKIPPED', reason };
     }
-    if (job.type === 'ANDROID_IMAGE_POST' && paceProfile(job.pace)) {
+    if (social) {
       // Paced (agent) posts: active hours, per-account daily limit and human pauses between accounts
       // on the same phone. Checked against what really ran on the device, not only the plan.
       const gate = await this.pacingGate(job);
@@ -116,6 +130,7 @@ export class AndroidScheduler {
     let prepared = false;
     try {
       let serial = await this.runtime.resolveSerial(job.device.avdName);
+      if (!serial && phonePost) return this.wait(jobId, 'Phone disconnected', new Date(Date.now() + 60_000));
       if (!serial) {
         // The AVD is not running, so any prepared screen it hosted is gone. Expire the hold before the
         // boot so a stale prepared state never outlives the runtime that carried it.
@@ -135,21 +150,29 @@ export class AndroidScheduler {
           }
           throw error;
         }
-      } else {
+      } else if (!phonePost) {
         await this.devices.refresh(job.deviceId);
       }
-      if (!serial || !await this.runtime.health(serial)) throw new Error('ADB unavailable or Android boot not complete');
+      // OFFLINE is a cached observation, not a hold. Probe only this phone under its lease;
+      // no open dashboard, global ADB restart or emulator boot should be needed on reconnect.
+      if (!serial || !await this.runtime.health(serial)) {
+        if (phonePost) return this.wait(jobId, 'Phone not ready', new Date(Date.now() + 60_000));
+        throw new Error('ADB unavailable or Android boot not complete');
+      }
       // Refresh rechecks enrolled host/guest identity. A missing app is recorded, but it is not a
       // device defect: Instagram work is refused by account health, not by blocking the device.
       const executionDevice = await this.devices.refresh(job.deviceId);
+      if (phonePost && ['OFFLINE', 'BOOTING', 'ATTENTION', 'ERROR'].includes(executionDevice.status)) {
+        return this.wait(jobId, `Phone ${executionDevice.status}; waiting for READY`, new Date(Date.now() + 60_000));
+      }
       if (executionDevice.status !== 'READY') {
         const reason = executionDevice.lastError || 'DEVICE_IDENTITY_NOT_READY';
-        await this.prisma.androidJob.update({ where: { id: jobId }, data: { status: 'NEEDS_ATTENTION', reason } });
+        await this.prisma.androidJob.updateMany({ where: { id: jobId, status: job.status }, data: { status: 'NEEDS_ATTENTION', reason } });
         return { status: 'NEEDS_ATTENTION', reason };
       }
       if (job.type === 'ANDROID_IMAGE_POST' && executionDevice.lastError && /missing/i.test(executionDevice.lastError)) {
         const reason = executionDevice.lastError;
-        await this.prisma.androidJob.update({ where: { id: jobId }, data: { status: 'NEEDS_ATTENTION', reason } });
+        await this.prisma.androidJob.updateMany({ where: { id: jobId, status: job.status }, data: { status: 'NEEDS_ATTENTION', reason } });
         return { status: 'NEEDS_ATTENTION', reason };
       }
       await lease.assertOwner();
@@ -161,6 +184,10 @@ export class AndroidScheduler {
         // The Instagram worker owns its statuses (READY_TO_PUBLISH / PUBLISHING / final) and the
         // Share boundary; the scheduler only guarantees exclusive lease + a claimed BUSY device.
         const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0).run(jobId);
+        if (phonePost && outcome.deviceAttention) {
+          await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, leaseJobId: jobId, status: 'BUSY' },
+            data: { status: 'ATTENTION', lastError: outcome.deviceAttention } });
+        }
         prepared = outcome.status === 'READY_FOR_REAL_POST';
         this.activity(jobId, account.workspaceId, account.id, 'image-post', outcome.status.toLowerCase(), { reason: outcome.reason ?? null });
         return { status: outcome.status, reason: outcome.reason, result: outcome.result };
@@ -176,7 +203,7 @@ export class AndroidScheduler {
       const reason = error?.message || String(error);
       const current = await this.prisma.androidJob.findUnique({ where: { id: jobId }, select: { publishBoundaryAt: true } });
       const afterBoundary = job.type === 'ANDROID_IMAGE_POST' && Boolean(current?.publishBoundaryAt);
-      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: { notIn: ['COMPLETED', 'AMBIGUOUS'] } },
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: { notIn: ['COMPLETED', 'AMBIGUOUS', 'PAUSED', 'NEEDS_ATTENTION', 'SKIPPED'] } },
         data: { status: afterBoundary ? 'AMBIGUOUS' : 'FAILED', reason, finishedAt: new Date() } });
       await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId },
         data: { status: busy ? 'ATTENTION' : 'ERROR', lastError: reason } });
@@ -309,8 +336,11 @@ export class AndroidScheduler {
 
   private async pacingGate(job: { id: string; accountId: string; deviceId: string; pace: string | null; notBefore: Date | null }) {
     const pace = paceProfile(job.pace);
-    if (!pace) return { action: 'run' as const };
     const now = new Date();
+    if (!pace) {
+      const used = await this.prisma.androidJob.count({ where: { accountId: job.accountId, publishBoundaryAt: { gte: wibDayStart(now) } } });
+      return used ? { action: 'skip' as const, reason: 'Daily limit reached: Share already attempted today (WIB)' } : { action: 'run' as const };
+    }
     const [lastSession, lastPublish, accountPostsToday] = await Promise.all([
       // Sessions that really used the phone (started), from any account on it.
       this.prisma.androidJob.findFirst({ where: { deviceId: job.deviceId, type: 'ANDROID_IMAGE_POST', id: { not: job.id }, startedAt: { not: null }, finishedAt: { not: null } },

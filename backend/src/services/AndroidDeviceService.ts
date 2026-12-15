@@ -4,6 +4,7 @@ import { AndroidPreparedStateService } from './AndroidPreparedStateService';
 import { androidIdentity, INSTAGRAM_PACKAGE } from './AndroidIdentityService';
 import { logActivity } from './ActivityLogService';
 import { isPhysicalAvdName } from './androidSerial';
+import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 
 const prisma = new PrismaClient();
 // A prepared screen lives only on a booted, READY device; every lifecycle transition below that
@@ -161,7 +162,7 @@ export const androidDevices = {
     return prisma.androidDevice.create({ data: { name, avdName, ramMb, cpuCores } });
   },
 
-  async refresh(id: string, clearAttention = false) {
+  async refresh(id: string, clearAttention = false, expectedLogoutHold?: string) {
     return exclusive(id, async () => {
       const device = await prisma.androidDevice.findUniqueOrThrow({ where: { id } });
       const serial = await androidRuntime.resolveSerial(device.avdName);
@@ -169,6 +170,19 @@ export const androidDevices = {
       // Identity and expected-app defects are real device state, so an explicit operator force cannot
       // clear them: force only clears a transient attention/error once the device is healthy again.
       const fitness = await deviceFitness(device, serial, Boolean(serial && ready));
+      const logout = /^\[IG_(?:LOGOUT|REEL):(\d+)\] /.exec(device.lastError || '');
+      if (clearAttention && (logout || expectedLogoutHold !== undefined)) {
+        if (!logout || expectedLogoutHold !== device.lastError || device.kind !== 'PHYSICAL'
+          || device.status !== 'ATTENTION' || device.leaseOwner || !serial || !ready || !fitness.guestVerified || fitness.appReason) {
+          throw new Error('Refresh the phone list and check the device before clearing an Instagram hold');
+        }
+        const profile = new AdbInstagramUiAdapter(serial, undefined, Number(logout[1]));
+        if (!await profile.hasClearProfile()) throw new Error('Open an active Instagram profile in the indicated slot');
+        // Do not clear a new hold, an operator lease or a job claimed during ADB inspection.
+        return prisma.androidDevice.update({ where: { id, status: 'ATTENTION', lastError: device.lastError, leaseOwner: null },
+          data: { status: 'READY', adbSerial: serial, lastError: null, identityError: null,
+            identityVerifiedAt: new Date(), lastHealthcheckAt: new Date() } });
+      }
       const forced = clearAttention && !fitness.defect;
       const status = fitness.defect && device.status !== 'BUSY' ? 'ATTENTION'
         : !forced && ['ATTENTION', 'ERROR'].includes(device.status) ? device.status

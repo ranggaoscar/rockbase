@@ -20,6 +20,7 @@ import { createVerificationBatch, redisBatchStore } from '../services/Verificati
 import { resolveProxyAssignment, ProxyValidationError } from '../services/ProxyAssignmentService';
 import { getRockBaseMode } from '../middleware/runtimeMode';
 import { browserManager } from '../services/BrowserManager';
+import { androidIdentity } from '../services/AndroidIdentityService';
 import { androidRuntime } from '../services/AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService';
 import { AdbInstagramUiAdapter } from '../services/instagram/AdbInstagramUiAdapter';
@@ -519,13 +520,29 @@ router.post('/:id/android/verify-identity', async (req: AuthRequest, res: Respon
     if (!lease) { res.status(409).json({ error: 'Device is busy (leased by a job); wait for it to finish' }); return; }
     try {
       await lease.assertOwner();
-      const adapter = new AdbInstagramUiAdapter(serial);
+      if (device.kind === 'PHYSICAL' && !(await androidIdentity.verifyGuest(serial, device.persistentMarker)).ok) {
+        res.status(409).json({ error: 'Identitas HP belum cocok. Periksa sambungan di Phones & Accounts.' }); return;
+      }
+      const slot = account.androidUserId ?? 0;
+      const adapter = new AdbInstagramUiAdapter(serial, undefined, slot);
+      const binding = { id, username: account.username, executionEngine: 'android', platform: 'Instagram',
+        homeDeviceId: device.id, androidUserId: account.androidUserId, androidHealth: account.androidHealth };
       await adapter.ensureInstagramForeground();
       const state = await adapter.detectSecurityState();
       if (state !== 'OK') {
         const evidence = await adapter.captureEvidence(`identity-${state.toLowerCase()}`).catch(() => null);
-        await prisma.socialAccount.update({ where: { id },
-          data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: `Instagram shows ${state}; operator action required` } });
+        // Before reading the profile, a generic prompt on a shared slot has no account identity.
+        const shared = device.kind === 'PHYSICAL' && await prisma.socialAccount.count({ where: {
+          id: { not: id }, platform: 'Instagram', executionEngine: 'android', homeDeviceId: device.id,
+          OR: slot === 0 ? [{ androidUserId: 0 }, { androidUserId: null }] : [{ androidUserId: slot }],
+        } });
+        if (!shared && (state === 'LOGIN_REQUIRED' || account.androidHealth !== 'LOGIN_REQUIRED')) {
+          await prisma.socialAccount.updateMany({ where: binding, data: {
+            androidHealth: state === 'LOGIN_REQUIRED' ? 'LOGIN_REQUIRED' : 'NEEDS_ATTENTION',
+            androidHealthReason: `Instagram shows ${state}; operator action required`,
+            androidLastVerifiedAt: null, androidVerifiedUsername: null,
+          } });
+        }
         res.status(409).json({ error: `Instagram shows ${state}; finish it manually on the device, then verify again`, state, evidence }); return;
       }
       const detectedRaw = await adapter.readActiveUsername();
@@ -536,13 +553,26 @@ router.post('/:id/android/verify-identity', async (req: AuthRequest, res: Respon
       const detected = detectedRaw.replace(/^@/, '');
       const expected = (account.username || '').replace(/^@/, '');
       if (detected.toLowerCase() !== expected.toLowerCase()) {
-        await prisma.socialAccount.update({ where: { id },
+        // Other active profiles are normal on a phone. Refuse verification without changing the target.
+        if (device.kind !== 'PHYSICAL' && account.androidHealth !== 'LOGIN_REQUIRED') await prisma.socialAccount.updateMany({ where: binding,
           data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: `ACCOUNT_MISMATCH: device shows @${detected}, account expects @${expected}`.slice(0, 500) } });
         res.status(409).json({ error: `ACCOUNT_MISMATCH: device shows @${detected} but this account expects @${expected}`, detected }); return;
       }
-      const updated = await prisma.socialAccount.update({ where: { id },
-        data: { androidVerifiedUsername: detected, androidLastVerifiedAt: new Date(), androidHealth: 'HEALTHY', androidHealthReason: null },
-        select: accountPublicSelect as any });
+      await lease.assertOwner();
+      const updated = await prisma.$transaction(async tx => {
+        const now = new Date();
+        const changed = await tx.socialAccount.updateMany({ where: { ...binding, homeDevice: { leaseOwner: lease.ownerId, enabled: true } },
+          data: { androidVerifiedUsername: detected, androidLastVerifiedAt: now, androidHealth: 'HEALTHY', androidHealthReason: null } });
+        if (!changed.count) return null;
+        if (device.kind === 'PHYSICAL') {
+          const key = { deviceId: device.id, androidUserId: slot, username: detected.toLowerCase() };
+          await tx.androidAppAccount.updateMany({ where: { deviceId: device.id, androidUserId: slot, active: true }, data: { active: false } });
+          await tx.androidAppAccount.upsert({ where: { deviceId_androidUserId_username: key },
+            create: { ...key, active: true }, update: { lastSeenAt: now, missingSince: null, active: true } });
+        }
+        return tx.socialAccount.findUniqueOrThrow({ where: { id }, select: accountPublicSelect as any });
+      });
+      if (!updated) { res.status(409).json({ error: 'Akun atau HP berubah. Periksa kembali.' }); return; }
       res.json({ account: accountPublicPayload(updated as any), detected });
     } finally {
       await lease.release().catch(() => undefined);

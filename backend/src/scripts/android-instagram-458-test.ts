@@ -1,7 +1,7 @@
 /**
  * Instagram 458 (Indonesian UI, Redmi Note 9 Pro) adapter coverage — hermetic, no device, no DB.
  *
- * Every screen is a real `uiautomator dump` captured from the phone (fixtures/instagram-458). The
+ * Except for the synthetic logout, screens use real dumps from the phone (fixtures/instagram-458). The
  * 458 quick editor and caption screen draw their "Selanjutnya" pill, caption field and the bottom of
  * the "Bagikan" button outside the accessibility tree, so those steps use a synthetic raw frame with
  * the same geometry that was measured on the device (blue pill 732..1051 × 2124..2244 in the
@@ -14,7 +14,7 @@ import { promises as fsp } from 'fs';
 import * as path from 'path';
 import {
   AdapterClock, AdbInstagramUiAdapter, findFirstTextBand, findPrimaryButton, inputTextCommand, InstagramUiTransport,
-  parseLsMinutes, parseUiXml, RawScreen, textInputProblem, UiNode,
+  ownsInstagramDialog, parseLsMinutes, parseUiXml, RawScreen, textInputProblem, UiNode,
 } from '../services/instagram/AdbInstagramUiAdapter';
 import { parsePostCount, parseTileCreatedAt, tileSelected, toMinutes } from '../services/instagram/instagramLocale';
 import { InstagramPublishNotApprovedError, InstagramScreenExpectationError } from '../services/instagram/InstagramUiAdapter';
@@ -72,6 +72,133 @@ function fakeClock(): AdapterClock & { slept: number } {
 const near = (a: { x: number; y: number }, b: { x: number; y: number }, tol = 3) => Math.abs(a.x - b.x) <= tol && Math.abs(a.y - b.y) <= tol;
 
 async function main() {
+  // IG 458 u999: both original-audio choices publish. Neither is a Next button.
+  {
+    const [gallery, editor, privacy, details, editing, audio, discard, reuse] = await Promise.all(
+      ['gallery', 'editor', 'details', 'clear', 'editing', 'final', 'leave2', 'reuse'].map(n => load(`reel-${n}.xml`)));
+    const reel = STAGED.replace('.png', '.mp4');
+    const tr = new Fake458Transport([], frame([{ ...PLACEHOLDER, y1: 1120, y2: 1150 }]));
+    tr.fileTimestampMinutes = async () => parseLsMinutes(STAGED_LISTING.replace('09:12', '14:10'));
+    const a = new AdbInstagramUiAdapter('423e3dda', tr, 999, fakeClock());
+    const tile = gallery.find(n => n.contentDesc.includes('Video dibuat'))!;
+    tr.dumpHierarchy = async () => [...gallery, { ...tile, contentDesc: 'Batal dipilih ' + tile.contentDesc.slice(8) }];
+    await assert.rejects(a.selectStagedImage(reel), /ambiguous/i);
+    assert.equal(tr.taps.length, 0);
+    tr.dumpHierarchy = async () => [gallery, editor, tr.backs === 0 ? [...details, ...privacy] : tr.backs === 1 ? [...details, ...reuse] : details,
+      [...details, ...editing], details, [...details, ...audio]][tr.index];
+    await a.selectStagedImage(reel);
+    await a.enterCaption(CAPTION);
+    assert.equal(tr.texts.join(''), CAPTION);
+    assert.equal(await a.detectSecurityState(), 'OK');
+    await assert.rejects(a.reachPublishBoundary(), { name: 'InstagramReelReviewError', message: /Meta AI/ });
+    assert.equal(tr.taps.length, 5); assert.equal(tr.backs, 2);
+    const profile = await load('own-profile-u0.xml');
+    const cancel = parseUiXml('<node resource-id="com.instagram.android:id/action_bar_cancel" content-desc="Batal" enabled="true" clickable="true" bounds="[0,102][154,256]"/>');
+    tr.dumpHierarchy = async () => tr.index === 7 ? profile : tr.index === 6 ? [...gallery, ...cancel]
+      : [[], [], [...details, ...audio], details, editor, [...editor, ...discard]][tr.backs];
+    assert(await a.discardBlockedReel('arnoldkawat'));
+    assert.deepEqual(tr.taps.slice(5), [{ x: 540, y: 1904 }, { x: 77, y: 179 }]);
+    assert(!await a.discardBlockedReel('arnoldkawat'));
+    console.log('PASS Reel: unique video, privacy Back, caption, manual audio review and bounded discard');
+  }
+
+  const focus = 'mCurrentFocus=Window{abc u0 .}\n mFocusedApp=AppWindowToken{a ActivityRecord{4d14bf u0 com.instagram.android/com.instagram.mainactivity.InstagramMainActivity t1}}';
+  assert(ownsInstagramDialog(focus, 0));
+  assert(!ownsInstagramDialog(focus, 999));
+  assert(!ownsInstagramDialog(focus.replace('u0 .', 'u999 .'), 0));
+  assert(!ownsInstagramDialog(focus.replace('com.instagram.android/', 'other.app/'), 0));
+  // Replay the signed-out notice separately from the underlying profile. Never press Oke.
+  const notice = (user: string) => parseUiXml(['igds_headline_headline', 'igds_headline_body', 'primary_button'].map((id, i) => {
+    const text = ['Kesalahan', `Anda telah keluar dari ${user}. Pemilik akun mungkin telah mengubah kata sandi tersebut.`, 'Oke'][i];
+    return `<node resource-id="com.instagram.android:id/${id}" text="${text}" bounds="[100,100][500,500]" clickable="${i === 2}"/>`;
+  }).join(''));
+  for (const user of ['budikanebo', 'someone.else', 'wrong-slot']) {
+    const logout = new Fake458Transport(['own-profile-u0.xml', 'switcher-top-u0.xml']);
+    let reads = 0;
+    if (user === 'wrong-slot') logout.focusedPackage = async () => logout.index >= 2 ? 'other.app' : 'com.instagram.android';
+    logout.dumpHierarchy = async () => {
+      if (logout.index < 2) return load(logout.current);
+      if (++reads > 1) throw new Error('logout alert was polled again');
+      return notice(user === 'wrong-slot' ? 'budikanebo' : user);
+    };
+    await assert.rejects(new AdbInstagramUiAdapter('423e3dda', logout, 0, fakeClock()).switchAccount('budikanebo'),
+      (err: any) => user === 'budikanebo' ? err.securityState === 'LOGIN_REQUIRED' : err instanceof InstagramScreenExpectationError);
+    assert.equal(logout.taps.length, 2);
+    assert.equal(logout.backs, 0, 'no navigation before persisting the skip');
+  }
+  console.log('PASS account-specific logout surfaced immediately; unrelated session not blamed');
+
+  for (const scenario of ['clear', 'gone', 'stuck', 'wrong-name', 'wrong-slot', 'changed', 'extra', 'login', 'wrong-profile']) {
+    const tr = new Fake458Transport(['own-profile-u0.xml']);
+    const adapter = new AdbInstagramUiAdapter('423e3dda', tr, 0, fakeClock());
+    let reads = 0;
+    tr.dumpHierarchy = async () => {
+      reads++;
+      if (scenario === 'gone' || (tr.backs && scenario === 'clear')) return load('own-profile-u0.xml');
+      if (tr.backs && scenario === 'wrong-profile') return load('own-profile-u999.xml');
+      if (scenario === 'login' || (scenario === 'changed' && reads > 1)) return [];
+      const nodes = notice(scenario === 'wrong-name' ? 'unrelated' : 'budikanebo');
+      if (scenario === 'extra') nodes.push({ ...nodes[2], text: 'Masuk' });
+      return nodes;
+    };
+    if (scenario === 'wrong-slot') tr.focusedPackage = async () => 'other.app';
+    const ok = await adapter.recoverSwitchLogout('budikanebo', 'arnoldkawat');
+    assert.equal(ok, ['clear', 'gone'].includes(scenario), scenario);
+    assert.equal(tr.backs, ['clear', 'stuck', 'wrong-profile'].includes(scenario) ? 1 : 0, scenario);
+    assert.deepEqual(tr.taps, []); assert.deepEqual(tr.texts, []);
+  }
+  console.log('PASS logout recovery: one Back on stable named notice only; verify original profile and slot');
+
+  const checkProfile = new Fake458Transport(['own-profile-u0.xml']);
+  const review = new AdbInstagramUiAdapter('423e3dda', checkProfile, 0, fakeClock());
+  assert(await review.hasClearProfile());
+  checkProfile.dumpHierarchy = async () => notice('budikanebo');
+  assert(!await review.hasClearProfile());
+  assert.equal(checkProfile.backs + checkProfile.taps.length, 0, 'manual check is read-only');
+
+  // The slot and own profile must still match at Create, not only before browsing.
+  const changed = new Fake458Transport(['own-profile-u0.xml', 'create-03-sheet.xml', 'create-05-gallery-staged.xml']);
+  await assert.rejects(new AdbInstagramUiAdapter('423e3dda', changed, 0, fakeClock()).openCreatePost('budikanebo'),
+    /profile changed/i);
+  assert.equal(changed.taps.length, 0);
+  const otherSlot = new Fake458Transport(['own-profile-u999.xml', 'switcher-top-u999.xml']);
+  otherSlot.focusedPackage = async () => 'other.app';
+  await assert.rejects(new AdbInstagramUiAdapter('423e3dda', otherSlot, 999, fakeClock()).switchAccount('grid_garis'), /focus/i);
+  assert.equal(otherSlot.taps.length, 0);
+  console.log('PASS refuses profile drift before Create and wrong-slot focus before switching');
+
+  // A bare label (e.g. the Close button) and a duplicate/disabled row are not selectable.
+  for (const problem of ['duplicate', 'disabled', 'close']) {
+    const tr = new Fake458Transport(['own-profile-u0.xml', 'switcher-top-u0.xml', 'own-profile-u999.xml']);
+    tr.dumpHierarchy = async () => {
+      const nodes = await load(tr.current);
+      if (tr.index === 1) {
+        const row = nodes.find(n => n.clickable && n.contentDesc.startsWith('budikanebo,'))!;
+        if (problem === 'duplicate') nodes.push({ ...row });
+        if (problem === 'disabled') row.enabled = false;
+      }
+      return nodes;
+    };
+    const realTap = tr.tap.bind(tr);
+    tr.tap = async (x, y) => { if (tr.index === 1) throw new Error('unsafe switcher tap'); await realTap(x, y); };
+    await assert.rejects(new AdbInstagramUiAdapter('423e3dda', tr, 0, fakeClock()).switchAccount(
+      problem === 'close' ? 'Tutup' : '@BudiKanebo'), /unsafe account row/i);
+    assert.equal(tr.taps.length, 1);
+  }
+  // The last Dual app row is clipped to 19px. Re-read it after scrolling, not at the edge.
+  const clipped = new Fake458Transport(['own-profile-u999.xml', 'switcher-top-u999.xml', 'switcher-end-u999.xml', 'own-profile-u999.xml']);
+  clipped.swipe = async (...args) => { clipped.swipes.push(args); clipped.index++; };
+  clipped.dumpHierarchy = async () => {
+    const nodes = await load(clipped.current);
+    if (clipped.index === 3) nodes.find(n => n.resourceId.endsWith(':id/action_bar_title'))!.text = 'modus_arsitektur';
+    return nodes;
+  };
+  assert(await new AdbInstagramUiAdapter('423e3dda', clipped, 999, fakeClock()).switchAccount('@Modus_Arsitektur'));
+  assert.equal(clipped.swipes.length, 1);
+  assert.equal(clipped.taps.length, 2);
+  assert.deepEqual(clipped.taps[1], { x: 540, y: 1709 });
+  console.log('PASS only one enabled account row; clipped row resolved on the next page');
+
   // ── locale parsing ──
   const tile = parseTileCreatedAt('Dipilih Gambar mini foto dibuat pada 15 Desember 2026 9:13');
   assert.equal(tile, toMinutes(2026, 12, 15, 9, 13));
@@ -111,6 +238,20 @@ async function main() {
   console.log('PASS classification: profile, picker, quick editor, caption screen and feed of 458 are known surfaces');
 
   // "Selesaikan penyiapan akun Anda" (after an account switch) is declined with its own "Lain kali".
+  // The Redmi returned the underlying profile XML while a modal covered the entire lower half.
+  const blocked = new Fake458Transport(['own-profile-u999.xml'], frame([
+    { x1: 0, y1: 0, x2: 1080, y2: 2400, rgb: [89, 89, 89] },
+    { x1: 44, y1: 1120, x2: 1036, y2: 2190, rgb: [255, 255, 255] },
+    { x1: 132, y1: 1907, x2: 948, y2: 2028, rgb: BLUE },
+  ]));
+  await assert.rejects(new AdbInstagramUiAdapter('423e3dda', blocked, 999, fakeClock()).detectSecurityState(), /overlay/i);
+  assert.equal(blocked.taps.length, 0, 'never guess the label from a similar shape');
+  const menu = new Fake458Transport(['create-03-sheet.xml'], frame([
+    { x1: 0, y1: 0, x2: 1080, y2: 1035, rgb: [127, 127, 127] },
+  ]));
+  const menuNodes = await new AdbInstagramUiAdapter('423e3dda', menu, 999, fakeClock()).dumpHierarchy();
+  assert.ok(menuNodes.some(n => n.contentDesc === 'Buat postingan baru'));
+  assert.equal(menu.taps.length, 0);
   const promo = new Fake458Transport(['promo-account-setup.xml', 'own-profile-u0.xml']);
   assert.equal(await new AdbInstagramUiAdapter('423e3dda', promo, 0, fakeClock()).detectSecurityState(), 'OK');
   assert.equal(promo.taps.length, 1, 'one tap: Lain kali');
@@ -196,6 +337,9 @@ async function main() {
   assert.equal(ok.published, true, ok.detail);
   assert.match(ok.detail || '', /42 → 43; caption matches/);
   assert.equal(verify.backs, 1, 'the newest post is opened read-only and closed with Back');
+  const different = await new AdbInstagramUiAdapter('423e3dda', new Fake458Transport(['own-profile-u0.xml', 'post-detail.xml']), 0, fakeClock())
+    .verifyPublished(new Date(), { postCountBefore: 42, caption: 'Another post entirely', username: 'arnoldkawat' });
+  assert.equal(different.published, null, 'counter alone cannot prove this job succeeded');
   const unchanged = await new AdbInstagramUiAdapter('423e3dda', new Fake458Transport(['own-profile-u0.xml']), 0, fakeClock())
     .verifyPublished(new Date(), { postCountBefore: 43 });
   assert.equal(unchanged.published, null, 'no counter change within the window is AMBIGUOUS, never success or failure');

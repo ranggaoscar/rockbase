@@ -219,7 +219,8 @@ export class AndroidRuntimeService {
     if (!isAdbSerial(serial) || !/^[a-zA-Z][a-zA-Z0-9_.]{1,200}$/.test(packageName)) throw new Error('Invalid ADB serial or package name');
     if (userId !== undefined) {
       assertUser(userId);
-      const listed = await this.shell(serial, ['pm', 'list', 'packages', '--user', String(userId), packageName]).catch(() => '');
+      const listed = await this.shell(serial, ['pm', 'list', 'packages', '--user', String(userId), packageName]);
+      if (/SecurityException|^Error:|Exception occurred/i.test(listed)) throw new Error('Cannot inspect packages for this Android user');
       return listed.split(/\r?\n/).some((line) => line.trim() === `package:${packageName}`);
     }
     try {
