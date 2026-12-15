@@ -3,6 +3,7 @@ import { AndroidDeviceLeaseService } from './AndroidDeviceLeaseService';
 import { androidDevices, androidMaxConcurrent } from './AndroidDeviceService';
 import { androidRuntime } from './AndroidRuntimeService';
 import { AndroidPreparedStateService, isSafeToExpire, preparedHoldUntil } from './AndroidPreparedStateService';
+import { phoneScreenOff } from './PhoneScreenOff';
 import { logActivity } from './ActivityLogService';
 import { decidePacing, paceProfile, wibDayStart } from './PhonePostPacing';
 import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
@@ -128,6 +129,7 @@ export class AndroidScheduler {
     const started = Date.now();
     let busy = false;
     let prepared = false;
+    let restoreScreen: (() => Promise<void>) | undefined;
     try {
       let serial = await this.runtime.resolveSerial(job.device.avdName);
       if (!serial && phonePost) return this.wait(jobId, 'Phone disconnected', new Date(Date.now() + 60_000));
@@ -181,6 +183,19 @@ export class AndroidScheduler {
       if (!claimed.count) throw new Error('Device no longer READY or lease lost');
       busy = true;
       if (job.type === 'ANDROID_IMAGE_POST') {
+        if (phonePost && await phoneScreenOff.enabled(executionDevice)) {
+          try {
+            if (executionDevice.hardwareSerial !== serial) throw new Error('Periksa identitas HP.');
+            restoreScreen = await phoneScreenOff.start(serial);
+          } catch (e: any) {
+            const reason = `Screen Off: ${e.message}`;
+            await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED', publishBoundaryAt: null },
+              data: { status: 'NEEDS_ATTENTION', reason, finishedAt: new Date() } });
+            this.activity(jobId, account.workspaceId, account.id, 'screen-off', 'blocked', { reason });
+            return { status: 'NEEDS_ATTENTION', reason };
+          }
+          await lease.assertOwner();
+        }
         // The Instagram worker owns its statuses (READY_TO_PUBLISH / PUBLISHING / final) and the
         // Share boundary; the scheduler only guarantees exclusive lease + a claimed BUSY device.
         const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0).run(jobId);
@@ -210,6 +225,16 @@ export class AndroidScheduler {
       this.activity(jobId, account.workspaceId, account.id, 'smoke', 'failed', { reason });
       return { status: 'FAILED', reason };
     } finally {
+      if (restoreScreen) {
+        try { await restoreScreen(); }
+        catch (e: any) {
+          // Never reclassify or replay a completed Share because the panel failed to return.
+          const reason = `Screen Off: ${e.message}`;
+          this.activity(jobId, account.workspaceId, account.id, 'screen-restore', 'failed', { reason });
+          await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, status: 'BUSY' },
+            data: { status: 'ATTENTION', lastError: reason } });
+        }
+      }
       if (busy) {
         const pending = await this.prisma.androidJob.count({ where: { deviceId: job.deviceId, status: 'QUEUED' } });
         await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, status: 'BUSY' },

@@ -414,7 +414,8 @@ Behaviour an agent can rely on:
   from the hierarchy, verify two matching captures of the exact title and buttons; no coordinate
   fallback on another layout. Unrecognized overlays require review. Do not accept WhatsApp sharing.
 - Supported Instagram UI: Indonesian (Instagram 458) and English (447), light mode, screen on and
-  unlocked while plugged in. Anything unexpected ends `NEEDS_ATTENTION` with a screenshot; nothing is
+  unlocked while plugged in. [Screen Off otomatis](PHONE_SCREEN_OFF.md) can blank a compatible physical panel during an assigned job without sleeping Android.
+  Unexpected Instagram UI ends `NEEDS_ATTENTION` with a screenshot; nothing is
   tapped blind. After an Instagram update, rehearse once without posting:
   `npx ts-node --transpile-only src/scripts/android-phone-post-probe.ts <serial> uploads/<img> --expect <username>`.
 - Chromium accounts keep using `POST /internal/hermes/posts`; phone accounts are skipped there with
