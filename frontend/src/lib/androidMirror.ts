@@ -40,6 +40,16 @@ function getSocket(): Socket {
   socket.on('android_mirror_meta', (m: MirrorMeta) => { retries.delete(keyOf(m.deviceId, m.quality)); dispatch('meta')(m) })
   socket.on('android_mirror_packet', dispatch('packet'))
   socket.on('android_mirror_end', (e: MirrorEnd) => { dispatch('end')(e); scheduleRejoin(e) })
+  // Transport loss does not deliver android_mirror_end. Invalidate the frozen frame;
+  // Socket.IO owns reconnect and the next connect event will join each stream once.
+  socket.on('disconnect', () => {
+    for (const { timer } of retries.values()) window.clearTimeout(timer)
+    retries.clear()
+    for (const [key, listeners] of handlers) {
+      const [deviceId, quality] = key.split('|')
+      for (const listener of listeners) listener.end({ deviceId, quality: quality as MirrorQuality, reason: 'Disconnected' })
+    }
+  })
   // Re-join every open mirror after a reconnect (backend restart, sleep, etc.).
   socket.on('connect', () => {
     for (const key of handlers.keys()) {

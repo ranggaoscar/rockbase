@@ -72,21 +72,35 @@ export class AndroidDeviceLeaseService {
     });
     let recovered = 0;
     for (const device of expired) {
-      const claimed = await this.prisma.androidDevice.updateMany({
-        where: { id: device.id, leaseOwner: device.leaseOwner, leaseExpiresAt: { lte: new Date() } },
-        data: { leaseOwner: null, leaseJobId: null, leaseExpiresAt: null, leaseHeartbeatAt: null,
-          status: 'ATTENTION', lastError: `Stale lease recovered for job ${device.leaseJobId || 'unknown'}; review device before reuse` },
+      // Revoke ownership and settle the exact in-flight job in one commit. A late owner must
+      // never see a runnable READY_TO_PUBLISH row after its device has been reclaimed.
+      const claimed = await this.prisma.$transaction(async tx => {
+        const revoked = await tx.androidDevice.updateMany({
+          where: { id: device.id, leaseOwner: device.leaseOwner, leaseJobId: device.leaseJobId, leaseExpiresAt: { lte: new Date() } },
+          data: { leaseOwner: null, leaseJobId: null, leaseExpiresAt: null, leaseHeartbeatAt: null,
+            status: 'ATTENTION', lastError: `Stale lease recovered for job ${device.leaseJobId || 'unknown'}; review device before reuse` },
+        });
+        if (!revoked.count || !device.leaseJobId) return revoked.count;
+        const job = { id: device.leaseJobId, deviceId: device.id };
+        const finishedAt = new Date();
+        await tx.androidJob.updateMany({
+          where: { ...job, status: { in: ['PUBLISHING', 'READY_TO_PUBLISH', 'RUNNING', 'QUEUED'] },
+            OR: [{ publishBoundaryAt: { not: null } }, { status: 'PUBLISHING' }] },
+          data: { status: 'AMBIGUOUS', verificationResult: 'UNVERIFIED', finishedAt,
+            reason: 'Lease expired during publication; verify the post manually, never retry automatically' },
+        });
+        await tx.androidJob.updateMany({
+          where: { ...job, status: { in: ['RUNNING', 'QUEUED', 'READY_TO_PUBLISH'] }, publishBoundaryAt: null },
+          data: { status: 'INTERRUPTED', reason: 'Worker stopped and device lease expired; operator review required', finishedAt },
+        });
+        return revoked.count;
       });
-      if (!claimed.count) continue;
+      if (!claimed) continue;
       recovered++;
       logActivity({ type: 'android', entityType: 'android_device', entityId: device.id,
         action: 'stale_lease_recovered', status: 'attention',
         message: `Recovered expired Android lease; operator review required`,
         metadata: { jobId: device.leaseJobId, ownerId: device.leaseOwner } });
-      if (device.leaseJobId) await this.prisma.androidJob.updateMany({
-        where: { id: device.leaseJobId, status: { in: ['RUNNING', 'QUEUED'] } },
-        data: { status: 'INTERRUPTED', reason: 'Worker stopped and device lease expired; operator review required', finishedAt: new Date() },
-      });
     }
     return recovered;
   }

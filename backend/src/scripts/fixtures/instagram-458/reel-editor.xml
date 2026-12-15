@@ -1,0 +1,4 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/clips_right_action_button" class="android.widget.Button" text="" content-desc="Berikutnya" clickable="true" enabled="true" bounds="[719,2144][1047,2168]"/>
+<node resource-id="com.instagram.android:id/capture_interactive_drawable_container" class="android.widget.FrameLayout" text="" content-desc="Pratinjau reel diputar" clickable="false" enabled="true" bounds="[0,102][1080,2022]"/>
+</hierarchy>

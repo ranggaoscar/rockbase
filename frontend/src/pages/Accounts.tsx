@@ -88,6 +88,7 @@ const statusDot: Record<string, string> = {
 
 const healthBadgeVariant: Record<string, 'success' | 'warning' | 'error' | 'outline'> = {
   HEALTHY: 'success',
+  LOGIN_REQUIRED: 'warning',
   NEEDS_RELOGIN: 'warning',
   CHECKPOINT: 'error',
   EXPIRED: 'error',
@@ -97,6 +98,7 @@ const healthBadgeVariant: Record<string, 'success' | 'warning' | 'error' | 'outl
 
 const healthLabel: Record<string, string> = {
   HEALTHY: 'Healthy',
+  LOGIN_REQUIRED: 'Perlu login ulang',
   NEEDS_RELOGIN: 'Needs Relogin',
   CHECKPOINT: 'Checkpoint',
   EXPIRED: 'Expired',

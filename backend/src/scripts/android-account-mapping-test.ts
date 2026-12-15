@@ -6,6 +6,9 @@ import assert from 'assert';
 import { PrismaClient } from '@prisma/client';
 import { AccountMappingService } from '../services/AccountMappingService';
 import { AccountScanService } from '../services/AccountScanService';
+import { androidRuntime } from '../services/AndroidRuntimeService';
+import { AdbInstagramUiAdapter } from '../services/instagram/AdbInstagramUiAdapter';
+import { InstagramAccountScanner } from '../services/instagram/InstagramAccountScanner';
 
 async function main() {
   assert.ok(process.env.DATABASE_URL?.includes('scratch'), 'Refuse real database');
@@ -68,12 +71,60 @@ async function main() {
   assert.strictEqual(row.rockbase?.engine, 'android');
   assert.strictEqual(row.rockbase?.homeDeviceId, phone.id);
 
+  // Even when a signed-out user disappears from the switcher, recovery belongs to the mapped slot.
+  await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'LOGIN_REQUIRED' } });
+  await prisma.androidAppAccount.updateMany({ where: { deviceId: phone.id, username: created.username }, data: { missingSince: new Date() } });
+  const review = await AccountScanService.shared(prisma).inventory(phone.id);
+  assert.deepEqual(review.loginRequired, [{ id: created.id, username: created.username, userId: 999 }]);
+  assert.deepEqual((await AccountScanService.shared(prisma).inventory(other.id)).loginRequired, []);
+  assert.deepEqual(review.checkSession, []);
+  await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'HEALTHY' } });
+  assert.deepEqual((await AccountScanService.shared(prisma).inventory(phone.id)).checkSession,
+    [{ id: created.id, username: created.username, userId: 999 }]);
+  await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'LOGIN_REQUIRED' } });
+  await prisma.androidAppAccount.updateMany({ where: { deviceId: phone.id, username: created.username }, data: { missingSince: null } });
+  await mapping.map(phone.id, [created.username], 'test');
+  assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: created.id } })).androidHealth, 'LOGIN_REQUIRED');
+
   // Unmap returns to the browser path, cookies intact.
   const un = await mapping.unmap(phone.id, ['arnoldkawat'], 'test');
   assert.strictEqual(un[0].result, 'mapped');
   const back = await prisma.socialAccount.findUniqueOrThrow({ where: { id: browser.id } });
   assert.ok(back.executionEngine === 'chromium' && back.homeDeviceId === null && back.cookies === 'enc-cookie');
 
+  // Partial scans must keep unseen accounts, release the lease and not advance last full scan.
+  const saved = { resolveSerial: androidRuntime.resolveSerial, shell: androidRuntime.shell, packageInstalled: androidRuntime.packageInstalled };
+  const adapter = AdbInstagramUiAdapter.prototype;
+  const sessions = { beginSession: adapter.beginSession, endSession: adapter.endSession };
+  const scanSlot = InstagramAccountScanner.prototype.scanSlot;
+  let restored = false;
+  try {
+    androidRuntime.resolveSerial = async () => 'test0001';
+    androidRuntime.shell = async () => 'UserInfo{0:Primary:13} running\nUserInfo{999:Clone:11} running';
+    androidRuntime.packageInstalled = async () => true;
+    adapter.beginSession = async () => {};
+    adapter.endSession = async () => { restored = true; };
+    InstagramAccountScanner.prototype.scanSlot = async userId => {
+      if (userId === 999) throw new Error('overlay');
+      return { userId, ok: true, activeUsername: 'arnoldkawat', usernames: ['arnoldkawat'], reason: 'Incomplete', steps: [] };
+    };
+    const scan = AccountScanService.shared(prisma);
+    await scan.start(phone.id, 'test');
+    for (let tries = 0; tries < 100 && scan.status(phone.id)?.state === 'running'; tries++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(scan.status(phone.id)?.state, 'failed');
+    assert.equal(scan.status(phone.id)?.partial, true);
+    assert.match(scan.status(phone.id)?.error || '', /Dual app: overlay/);
+    assert.ok(restored);
+    await assert.rejects(mapping.map(phone.id, 'all', 'test'), /scan/i);
+    const after = await scan.inventory(phone.id);
+    assert.equal(after.total, inv.total);
+    assert.equal(after.lastScanAt, inv.lastScanAt);
+    assert.equal((await prisma.androidDevice.findUniqueOrThrow({ where: { id: phone.id } })).leaseOwner, null);
+    console.log('PASS partial scan retains previous inventory and releases session + lease');
+  } finally {
+    Object.assign(androidRuntime, saved); Object.assign(adapter, sessions);
+    InstagramAccountScanner.prototype.scanSlot = scanSlot;
+  }
   await prisma.$disconnect();
   console.log('PASS android-account-mapping: map existing (case-insensitive), create new with slot, roam (auto when gone from old phone, explicit move when on both), skip queued-browser / two-slot / missing, idempotent, inventory, unmap keeps cookies');
 }

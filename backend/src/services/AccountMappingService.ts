@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import { logActivity } from './ActivityLogService';
-import { slotLabel } from './AccountScanService';
+import { AccountScanService, slotLabel } from './AccountScanService';
 
 /**
  * Map Instagram accounts found by a phone scan onto RockBase accounts.
@@ -29,6 +29,10 @@ export class AccountMappingService {
   async map(deviceId: string, usernames: string[] | 'all', actor: string, options: { move?: boolean } = {}): Promise<MapOutcome[]> {
     const device = await this.prisma.androidDevice.findUnique({ where: { id: deviceId } });
     if (!device || !device.enabled) throw new Error('Registered, enabled phone required');
+    const scan = AccountScanService.shared(this.prisma).status(deviceId);
+    if (scan?.state === 'running' || (usernames === 'all' && scan?.state === 'failed')) {
+      throw new Error('Complete a fresh scan before mapping this inventory');
+    }
     const inventory = await this.prisma.androidAppAccount.findMany({ where: { deviceId, missingSince: null } });
     const wanted = usernames === 'all' ? inventory.map((r) => r.username) : [...new Set(usernames.map((u) => String(u).trim().toLowerCase().replace(/^@/, '')))];
     const outcomes: MapOutcome[] = [];
@@ -63,7 +67,7 @@ export class AccountMappingService {
         }
         movedFrom = oldPhone?.name || 'another phone';
       }
-      const busyAndroid = await this.prisma.androidJob.count({ where: { accountId: account.id, status: { in: ['QUEUED', 'RUNNING', 'PUBLISHING', 'READY_TO_PUBLISH', 'READY_FOR_REAL_POST'] } } });
+      const busyAndroid = await this.prisma.androidJob.count({ where: { accountId: account.id, status: { in: ['QUEUED', 'PAUSED', 'RUNNING', 'PUBLISHING', 'READY_TO_PUBLISH', 'READY_FOR_REAL_POST'] } } });
       if (busyAndroid) { outcomes.push({ username, result: 'skipped', accountId: account.id, reason: 'Android job in progress for this account' }); continue; }
       // Browser posts already queued for this account would be refused by the Chromium worker once the
       // engine changes. Keep them working instead of failing them silently.
@@ -71,7 +75,8 @@ export class AccountMappingService {
         status: { in: ['pending', 'queued', 'scheduled', 'processing', 'pending_verify'] } } });
       if (pendingBrowser) { outcomes.push({ username, result: 'skipped', accountId: account.id, reason: `${pendingBrowser} browser post(s) still queued; map after they finish` }); continue; }
       await this.prisma.socialAccount.update({ where: { id: account.id }, data: {
-        executionEngine: 'android', homeDeviceId: deviceId, androidUserId: slot.androidUserId, ...evidence } });
+        executionEngine: 'android', homeDeviceId: deviceId, androidUserId: slot.androidUserId,
+        ...(account.androidHealth === 'LOGIN_REQUIRED' ? { androidLastVerifiedAt: null, androidVerifiedUsername: null } : evidence) } });
       outcomes.push(movedFrom ? { username, result: 'moved', accountId: account.id, reason: `from ${movedFrom}` } : { username, result: 'mapped', accountId: account.id });
     }
     logActivity({ type: 'android', entityType: 'android_device', entityId: deviceId, action: 'accounts-mapped', status: 'updated',
@@ -88,7 +93,7 @@ export class AccountMappingService {
       const account = (await this.prisma.socialAccount.findMany({ where: { platform: 'Instagram', homeDeviceId: deviceId } }))
         .find((a) => a.username.toLowerCase() === username);
       if (!account) { outcomes.push({ username, result: 'skipped', reason: 'Not mapped to this phone' }); continue; }
-      const busy = await this.prisma.androidJob.count({ where: { accountId: account.id, status: { in: ['QUEUED', 'RUNNING', 'PUBLISHING', 'READY_TO_PUBLISH', 'READY_FOR_REAL_POST'] } } });
+      const busy = await this.prisma.androidJob.count({ where: { accountId: account.id, status: { in: ['QUEUED', 'PAUSED', 'RUNNING', 'PUBLISHING', 'READY_TO_PUBLISH', 'READY_FOR_REAL_POST'] } } });
       if (busy) { outcomes.push({ username, result: 'skipped', accountId: account.id, reason: 'Android job in progress for this account' }); continue; }
       await this.prisma.socialAccount.update({ where: { id: account.id }, data: { executionEngine: 'chromium', homeDeviceId: null, androidUserId: null } });
       outcomes.push({ username, result: 'mapped', accountId: account.id });

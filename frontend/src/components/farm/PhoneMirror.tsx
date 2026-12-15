@@ -50,7 +50,7 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
     }, 1000)
 
     const makeDecoder = () => {
-      decoder?.close()
+      if (decoder?.state !== 'closed') decoder?.close()
       configured = false
       decoder = new VideoDecoder({
         output: (frame) => {
@@ -68,7 +68,7 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
     makeDecoder()
 
     const unsubscribe = subscribeMirror(deviceId, quality, {
-      meta: (m) => { canvas.width = m.width; canvas.height = m.height; makeDecoder(); setState((s) => (s === 'ended' ? 'connecting' : s)) },
+      meta: (m) => { canvas.width = m.width; canvas.height = m.height; makeDecoder(); setState('connecting') },
       packet: (p) => {
         if (!decoder || decoder.state === 'closed') makeDecoder()
         const data = new Uint8Array(p.data)
@@ -85,7 +85,11 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
           decoder!.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: (timestamp += 33_333), data }))
         } catch { configured = false }
       },
-      end: (e) => { setState('ended'); setReason(e.reason) },
+      end: (e) => {
+        if (decoder?.state !== 'closed') decoder?.close()
+        ctx?.clearRect(0, 0, canvas.width, canvas.height)
+        setState('ended'); setReason(e.reason)
+      },
     })
     return () => {
       unsubscribe()

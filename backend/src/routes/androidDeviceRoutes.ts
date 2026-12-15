@@ -8,6 +8,7 @@ import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
 import { AccountScanService } from '../services/AccountScanService';
 import { AccountMappingService } from '../services/AccountMappingService';
+import { campaignMonitor, controlCampaign, validCampaignKey } from '../services/PhoneCampaignService';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
 const router = Router();
@@ -33,6 +34,33 @@ function failure(res: Response, error: unknown) {
   } else {
     res.status(409).json({ error: error instanceof Error ? error.message : 'Android operation failed' });
   }
+}
+
+router.get('/campaigns', async (req, res) => {
+  const key = req.query.key;
+  if (key !== undefined && !validCampaignKey(key)) { res.status(400).json({ error: 'Invalid batch key' }); return; }
+  try {
+    const view = await campaignMonitor(prisma, key);
+    if (key && !view.selected) { res.status(404).json({ error: 'Batch not found' }); return; }
+    res.json(view);
+  } catch (error) { failure(res, error); }
+});
+
+for (const action of ['pause', 'resume'] as const) {
+  router.post(`/campaigns/:key/${action}`, async (req, res) => {
+    const key = req.params.key;
+    if (!validCampaignKey(key) || !req.is('application/json') || req.body?.confirm !== action
+        || (action === 'resume' && typeof req.body?.revision !== 'string')) {
+      res.status(400).json({ error: 'Invalid campaign confirmation' }); return;
+    }
+    try {
+      const applied = await controlCampaign(prisma, `agent-batch:${key}`, action, req.body.revision);
+      if (!applied) { res.status(409).json({ error: 'Status berubah. Periksa lagi sebelum melanjutkan.' }); return; }
+      const view = await campaignMonitor(prisma, key);
+      if (!view.selected) { res.status(404).json({ error: 'Batch not found' }); return; }
+      res.json(view);
+    } catch (error) { failure(res, error); }
+  });
 }
 
 router.get('/tooling', async (_req, res) => {
@@ -98,7 +126,7 @@ for (const action of ['start', 'stop', 'restart', 'health'] as const) {
   router.post('/:id/' + action, async (req: AuthRequest, res: Response) => {
     try {
       const id = String(req.params.id);
-      const device = action === 'health' ? await androidDevices.refresh(id, true) : await androidDevices[action](id);
+      const device = action === 'health' ? await androidDevices.refresh(id, true, req.body?.logoutHold) : await androidDevices[action](id);
       res.json({ device });
     } catch (error) { failure(res, error); }
   });

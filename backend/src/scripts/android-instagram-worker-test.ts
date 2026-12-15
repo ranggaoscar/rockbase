@@ -19,7 +19,7 @@ import { PrismaClient } from '@prisma/client';
 import { AndroidScheduler, InstagramRunnerFactory } from '../services/AndroidScheduler';
 import { InstagramAndroidWorker, InstagramJobOutcome } from '../services/instagram/InstagramAndroidWorker';
 import {
-  InstagramPublishVerification, InstagramSecurityState, InstagramUiAdapter,
+  InstagramPublishVerification, InstagramReelReviewError, InstagramSecurityError, InstagramSecurityState, InstagramUiAdapter,
 } from '../services/instagram/InstagramUiAdapter';
 
 type Step = 'ensure' | 'open' | 'select' | 'caption' | 'boundary' | 'prepare' | 'share' | 'verify';
@@ -127,6 +127,28 @@ async function main() {
   await fsp.writeFile(mediaPath, PNG);
   mediaSha = createHash('sha256').update(PNG).digest('hex');
 
+  // Even when publishing is enabled, no adapter may cross the photo boundary for a Reel.
+  await reset();
+  const reelAccount = await makeAccount('reel.test');
+  const reelPath = path.join(TMP, 'rockbase-instagram-worker-media.mp4');
+  await fsp.writeFile(reelPath, PNG); // fake stager; container validation belongs to the batch suite
+  try {
+    for (const audio of [false, true]) {
+      const item = await makeDraft(reelAccount.id, `reel-${audio}`, { mediaPath: reelPath });
+      const fake = new FakeAdapter(); fake.username = 'reel.test';
+      if (audio) fake.errors.boundary = new InstagramReelReviewError();
+      const stager = fakeMedia();
+      stager.stage = async () => ({ remote: `/sdcard/Pictures/RockBase/${item.id}.mp4`, bytes: PNG.length, sha256: mediaSha });
+      const blocked = await workerFor(fake, stager).run(item.id);
+      assert.equal(blocked.status, 'NEEDS_ATTENTION');
+      const saved = await jobRow(item.id);
+      assert.equal(saved.verificationResult, audio ? 'REEL_AUDIO_REVIEW' : 'REEL_MANUAL_REVIEW');
+      assert.equal(saved.publishBoundaryAt, null); assert.equal(fake.sharePresses, 0);
+      assert.equal((await accountRow(reelAccount.id)).androidHealth, 'HEALTHY');
+      assert.equal(stager.cleaned.length, 1);
+    }
+  } finally { await fsp.unlink(reelPath); }
+
   // ── 1. Identity MATCH allows progression → exactly one Share → verified SUCCESS ──
   await reset();
   let account = await makeAccount('rockbase.test');
@@ -149,6 +171,12 @@ async function main() {
   assert.equal(acc.androidVerifiedUsername, 'rockbase.test');
   assert.ok(acc.androidLastVerifiedAt);
   console.log('PASS identity MATCH progresses to exactly one verified Share');
+
+  const repeat = await makeDraft(account.id, 'second-today');
+  const duplicate = new FakeAdapter(); duplicate.username = 'rockbase.test';
+  assert.equal((await workerFor(duplicate).run(repeat.id)).status, 'SKIPPED');
+  assert.equal(duplicate.sharePresses, 0);
+  assert.equal((await jobRow(repeat.id)).publishBoundaryAt, null);
 
   // ── 2. Re-delivery after the boundary can never press Share again ──
   adapter = new FakeAdapter();
@@ -180,7 +208,97 @@ async function main() {
   assert.match(acc.androidHealthReason || '', /ACCOUNT_MISMATCH/);
   console.log('PASS ACCOUNT_MISMATCH blocks the post and flags the account');
 
-  // ── 4. Login wall → NEEDS_ATTENTION, one evidence artifact, no Share ──
+  await reset();
+  account = await makeAccount('rockbase.test');
+  draft = await makeDraft(account.id, 'switch');
+  const switching = new class extends FakeAdapter {
+    requested?: string;
+    async switchAccount(name: string) { this.steps.push('switch'); this.username = name; return true; }
+    async openCreatePost(expected?: string) { this.requested = expected; await super.openCreatePost(); }
+  }();
+  switching.username = 'old.profile';
+  outcome = await workerFor(switching).run(draft.id);
+  assert.equal(switching.requested, 'rockbase.test', 'worker must bind Create to the requested account');
+  assert.deepEqual(switching.steps.filter(s => ['username', 'switch', 'open'].includes(s)), ['username', 'switch', 'username', 'open']);
+  assert.equal(outcome.status, 'COMPLETED');
+  await reset();
+  account = await makeAccount('rockbase.test');
+  draft = await makeDraft(account.id, 'misleading-switch');
+  const stale = Object.assign(new FakeAdapter(), { username: 'old.profile', switchAccount: async () => true });
+  assert.equal((await workerFor(stale).run(draft.id)).status, 'NEEDS_ATTENTION');
+  assert(!stale.steps.includes('open'));
+  assert.equal(stale.sharePresses, 0);
+  assert.equal((await jobRow(draft.id)).publishBoundaryAt, null);
+  console.log('PASS switch requires a fresh identity and binds Create to the job account');
+  await reset();
+  account = await makeAccount('rockbase.test');
+  const other = await makeAccount('other.test');
+  draft = await makeDraft(account.id, 'logged-out-on-switch');
+  const expired = Object.assign(new FakeAdapter(), { username: 'old.profile', switchAccount: async () => {
+    throw new InstagramSecurityError('LOGIN_REQUIRED', 'Session ended; sign in manually');
+  } });
+  assert.equal((await workerFor(expired).run(draft.id)).status, 'SKIPPED');
+  assert.equal((await jobRow(draft.id)).verificationResult, 'SECURITY_LOGIN_REQUIRED');
+  const flagged = await accountRow(account.id);
+  assert.equal(flagged.androidHealth, 'LOGIN_REQUIRED');
+  assert.equal(flagged.androidLastVerifiedAt, null);
+  assert.equal((await jobRow(draft.id)).status, 'SKIPPED');
+  assert.equal((await jobRow(draft.id)).publishBoundaryAt, null);
+  const blocked = new FakeAdapter();
+  const pending = await makeDraft(account.id, 'already-expired');
+  assert.equal((await workerFor(blocked).run(pending.id)).status, 'SKIPPED');
+  assert.equal((await jobRow(pending.id)).verificationResult, 'SECURITY_LOGIN_REQUIRED');
+  assert.deepEqual(blocked.steps, []);
+  const next = new FakeAdapter(); next.username = other.username;
+  assert.equal((await workerFor(next).run((await makeDraft(other.id, 'next-account')).id)).status, 'COMPLETED');
+  assert(!expired.steps.includes('open'));
+  assert.equal(expired.sharePresses, 0);
+  console.log('PASS signed-out account is not reported as a switching mismatch');
+
+  // Run the real scheduler with a synthetic phone. Recovery is allowed only after the skip is durable.
+  for (const recovery of ['clear', 'stuck', 'unreadable']) {
+    await reset();
+    await prisma.androidDevice.update({ where: { id: deviceId }, data: { kind: 'PHYSICAL' } });
+    const lost = await makeAccount('lost.test');
+    const active = await makeAccount('active.test');
+    const first = await makeDraft(lost.id, 'logout-' + recovery);
+    const second = await makeDraft(active.id, 'healthy-' + recovery);
+    const getDevice = () => prisma.androidDevice.findUniqueOrThrow({ where: { id: deviceId } });
+    const events: string[] = [];
+    const phone = Object.assign(new FakeAdapter(), { username: active.username,
+      switchAccount: async () => { throw new InstagramSecurityError('LOGIN_REQUIRED', 'signed out'); },
+      recoverSwitchLogout: async (target: string, prior: string) => {
+        events.push(target, prior, (await jobRow(first.id)).status, (await accountRow(lost.id)).androidHealth,
+          (await getDevice()).leaseJobId || 'no lease', String(phone.evidenceCount));
+        if (recovery === 'unreadable') throw new Error('ADB lost');
+        return recovery === 'clear';
+      } });
+    const runner = new AndroidScheduler(prisma, { refresh: getDevice } as any,
+      { resolveSerial: async () => 'fixture', health: async () => true } as any, undefined,
+      () => ({ run: jobId => workerFor(phone).run(jobId, true) }));
+    assert.equal((await runner.run(first.id)).status, 'SKIPPED');
+    assert.deepEqual(events, [lost.username, active.username, 'SKIPPED', 'LOGIN_REQUIRED', first.id, '1']);
+    assert.equal((await getDevice()).status, recovery === 'clear' ? 'READY' : 'ATTENTION');
+    assert.deepEqual((await jobRow(first.id)).result, { logoutRecovery: recovery === 'clear' ? 'RESTORED' : 'REVIEW_REQUIRED', androidUserId: 0 });
+    if (recovery !== 'clear') assert.match((await getDevice()).lastError || '', /^\[IG_LOGOUT:0\] /);
+    assert.equal((await getDevice()).leaseOwner, null);
+    assert.equal((await jobRow(first.id)).publishBoundaryAt, null);
+    assert.equal((await runner.run(second.id)).status, recovery === 'clear' ? 'READY_FOR_REAL_POST' : 'WAITING');
+    assert.equal((await jobRow(second.id)).status, recovery === 'clear' ? 'READY_FOR_REAL_POST' : 'QUEUED');
+    assert.equal((await accountRow(active.id)).androidHealth, 'HEALTHY');
+    assert.equal(phone.sharePresses, 0);
+  }
+  console.log('PASS logout: skip before recovery, hold only a blocked phone, no retry or Share');
+
+  await reset();
+  account = await makeAccount('rockbase.test');
+  draft = await makeDraft(account.id, 'unknown-screen');
+  adapter = new FakeAdapter(); adapter.security = ['UNKNOWN'];
+  assert.equal((await workerFor(adapter).run(draft.id)).status, 'NEEDS_ATTENTION');
+  assert.equal((await accountRow(account.id)).androidHealth, 'HEALTHY', 'unknown surface is not proof of account failure');
+  assert.equal(adapter.sharePresses, 0);
+
+  // ── 4. Login wall → SKIPPED, one evidence artifact, no Share ──
   await reset();
   account = await makeAccount('rockbase.test');
   draft = await makeDraft(account.id, 'login-wall');
@@ -188,12 +306,18 @@ async function main() {
   adapter.username = 'rockbase.test';
   adapter.security = ['LOGIN_REQUIRED'];
   outcome = await workerFor(adapter).run(draft.id);
-  assert.equal(outcome.status, 'NEEDS_ATTENTION');
+  assert.equal(outcome.status, 'SKIPPED');
   row = await jobRow(draft.id);
   assert.equal(row.verificationResult, 'SECURITY_LOGIN_REQUIRED');
   assert.equal(adapter.sharePresses, 0);
   assert.ok(adapter.evidenceCount >= 1, 'one useful evidence artifact is saved');
-  assert.equal((await accountRow(account.id)).androidHealth, 'NEEDS_ATTENTION');
+  assert.equal((await accountRow(account.id)).androidHealth, 'LOGIN_REQUIRED');
+  const sibling = await makeAccount('sibling.test');
+  adapter.security = ['LOGIN_REQUIRED'];
+  const shared = await makeDraft(sibling.id, 'unattributed-wall');
+  assert.equal((await workerFor(adapter).run(shared.id)).status, 'SKIPPED');
+  assert.equal((await accountRow(sibling.id)).androidHealth, 'HEALTHY', 'a shared login wall cannot identify a user');
+  assert.equal((await jobRow(shared.id)).verificationResult, 'SLOT_LOGIN_REQUIRED');
   console.log('PASS login wall stops the run with evidence and no Share');
 
   // ── 5. Checkpoint mid-flow → NEEDS_ATTENTION, no Share ──
@@ -270,6 +394,18 @@ async function main() {
   assert.equal(adapter.sharePresses, 0);
   console.log('PASS undetectable identity fails closed with NEEDS_ATTENTION');
 
+  await reset();
+  account = await makeAccount('rockbase.test');
+  const interrupted = await makeDraft(account.id, 'pause-during-prep');
+  const pausing = new FakeAdapter(); pausing.username = 'rockbase.test';
+  pausing.beforeOpen = async () => {
+    await prisma.androidJob.update({ where: { id: interrupted.id }, data: { status: 'NEEDS_ATTENTION', verificationResult: 'BATCH_PAUSED' } });
+  };
+  await workerFor(pausing).run(interrupted.id);
+  assert.equal(pausing.sharePresses, 0);
+  assert.ok(!pausing.steps.includes('select'), 'pause must stop at next checkpoint');
+  assert.equal((await jobRow(interrupted.id)).verificationResult, 'BATCH_PAUSED');
+
   // ── 10. Concurrent attempts: the atomic boundary allows exactly one Share ──
   await reset();
   account = await makeAccount('rockbase.test');
@@ -288,6 +424,23 @@ async function main() {
   assert.equal(row.verificationResult, 'SUCCESS');
   console.log('PASS concurrent attempts: single Share, one COMPLETED + one AMBIGUOUS');
 
+  await reset();
+  account = await makeAccount('rockbase.test');
+  const separate = await Promise.all(['early', 'late'].map(key => makeDraft(account.id, key)));
+  const adapters = [new FakeAdapter(), new FakeAdapter()];
+  let count = 0;
+  let unlock!: () => void;
+  const barrier = new Promise<void>(resolve => { unlock = resolve; });
+  for (const a of adapters) {
+    a.username = 'rockbase.test';
+    a.beforeOpen = async () => { if (++count === 2) unlock(); await barrier; };
+  }
+  const runs = await Promise.all(separate.map((d,i) => workerFor(adapters[i]).run(d.id)));
+  assert.deepEqual(runs.map(r => r.status).sort(), ['COMPLETED', 'NEEDS_ATTENTION']);
+  assert.equal(adapters[0].sharePresses + adapters[1].sharePresses, 1);
+  assert.equal(await prisma.androidJob.count({ where: { accountId: account.id, publishBoundaryAt: { not: null } } }), 1);
+  console.log('PASS two jobs for one account racing at Share consume only one WIB slot');
+
   // ── 11. Scheduler gating: drafts never reach the device, unhealthy accounts are skipped ──
   const gateCalls: string[] = [];
   const fakeDevices = { start: async () => { gateCalls.push('start'); throw new Error('device work must not start'); },
@@ -305,6 +458,15 @@ async function main() {
   assert.match(s1.reason || '', /awaits a verified Instagram identity and operator approval/);
   assert.equal(gateCalls.length, 0, 'no device work for unapproved drafts');
 
+  const login = await makeAccount('rockbase.login', 'LOGIN_REQUIRED');
+  const queued = await makeDraft(login.id, 'scheduler-login');
+  assert.equal((await scheduler.run(queued.id)).status, 'SKIPPED');
+  assert.equal((await jobRow(queued.id)).verificationResult, 'SECURITY_LOGIN_REQUIRED');
+  const absent = await makeAccount('missing.test');
+  await prisma.androidAppAccount.create({ data: { username: absent.username, deviceId, androidUserId: 0, missingSince: new Date() } });
+  const notSeen = await makeDraft(absent.id, 'missing-from-scan');
+  assert.equal((await scheduler.run(notSeen.id)).status, 'SKIPPED');
+  assert.equal((await jobRow(notSeen.id)).verificationResult, 'ACCOUNT_MISSING');
   const unhealthy = await makeAccount('rockbase.attention', 'NEEDS_ATTENTION');
   const gated = await makeDraft(unhealthy.id, 'scheduler-unhealthy');
   const s2 = await scheduler.run(gated.id);

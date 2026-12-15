@@ -1,0 +1,9 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,102][1080,2168]"/>
+<node resource-id="com.instagram.android:id/bottom_sheet_container" class="android.widget.FrameLayout" text="" content-desc="" clickable="false" enabled="true" bounds="[0,1390][1080,2168]"/>
+<node resource-id="com.instagram.android:id/clips_original_audio_nux_sheet_container" class="android.view.ViewGroup" text="" content-desc="" clickable="false" enabled="true" bounds="[0,1476][1080,2168]"/>
+<node resource-id="com.instagram.android:id/clips_original_audio_nux_sheet_title" class="android.widget.TextView" text="Pembaruan terhadap audio asli Anda" content-desc="" clickable="false" enabled="true" bounds="[88,1498][992,1671]"/>
+<node resource-id="com.instagram.android:id/clips_original_audio_nux_sheet_content" class="android.widget.TextView" text="Audio asli dari reel ini dan reel mendatang yang Anda bagikan di Instagram bisa digunakan oleh orang di aplikasi dan situs web Meta AI untuk membuat video. Anda bisa menonaktifkan ini sekarang atau kapan saja di pengaturan Anda." content-desc="" clickable="false" enabled="true" bounds="[88,1693][992,1918]"/>
+<node resource-id="com.instagram.android:id/clips_original_audio_nux_sheet_share_button" class="android.widget.Button" text="" content-desc="Bagikan" clickable="true" enabled="true" bounds="[88,1984][992,2105]"/>
+<node resource-id="com.instagram.android:id/clips_original_audio_nux_sheet_turn_off_and_share_button" class="android.widget.FrameLayout" text="" content-desc="Nonaktifkan dan bagikan" clickable="true" enabled="true" bounds="[88,2105][992,2168]"/>
+</hierarchy>

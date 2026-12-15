@@ -1,0 +1,9 @@
+<hierarchy>
+<node resource-id="" class="android.view.View" text="" content-desc="Pratinjau" clickable="false" enabled="true" bounds="[337,295][744,1021]"/>
+<node resource-id="" class="android.widget.TextView" text="Pratinjau" content-desc="" clickable="true" enabled="true" bounds="[370,299][563,431]"/>
+<node resource-id="" class="android.widget.TextView" text="Edit sampul" content-desc="" clickable="true" enabled="true" bounds="[370,886][606,1018]"/>
+<node resource-id="" class="android.widget.TextView" text="Tandai orang" content-desc="" clickable="false" enabled="true" bounds="[143,1440][406,1493]"/>
+<node resource-id="com.instagram.android:id/save_draft_button" class="android.widget.Button" text="" content-desc="Simpan draf" clickable="true" enabled="true" bounds="[44,2094][518,2168]"/>
+<node resource-id="com.instagram.android:id/share_button" class="android.widget.Button" text="" content-desc="Selanjutnya" clickable="true" enabled="true" bounds="[562,2094][1036,2168]"/>
+<node resource-id="com.instagram.android:id/action_bar_title" class="android.widget.TextView" text="Reel baru" content-desc="Reel baru" clickable="true" enabled="true" bounds="[198,146][445,211]"/>
+</hierarchy>

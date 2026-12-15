@@ -1,8 +1,10 @@
 import { createPortal } from 'react-dom'
-import { useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Check, Circle, Home, Link2, Loader2, Plug, RefreshCw, ScanSearch, Signal, Usb, Wifi, X } from 'lucide-react'
 import api from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import CampaignMonitor from '@/components/farm/CampaignMonitor'
 import PhoneMirror from '@/components/farm/PhoneMirror'
 import { PHONES_DESTINATION } from '@/lib/productNav'
 import { cn } from '@/lib/utils'
@@ -30,7 +32,8 @@ export interface PhoneDevice {
 interface InvAccount { username: string; active: boolean; missing: boolean; rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null; homeDeviceName?: string | null } }
 interface InvSlot { userId: number; label: string; accounts: InvAccount[] }
 interface ScanProgress { state: 'running' | 'done' | 'failed'; step: string | null; error: string | null; finishedAt: string | null }
-interface Inventory { slots: InvSlot[]; lastScanAt: string | null; total: number; inRockBase: number; scan: ScanProgress | null }
+interface LoginTarget { id: string; username: string; userId: number }
+interface Inventory { loginRequired?: LoginTarget[]; checkSession?: LoginTarget[]; slots: InvSlot[]; lastScanAt: string | null; total: number; inRockBase: number; scan: ScanProgress | null }
 
 const slotName = (userId: number, fallback?: string) => (userId === 0 ? 'Utama' : userId === 999 ? 'Dual app' : fallback || `User ${userId}`)
 
@@ -41,7 +44,7 @@ function activity(device: PhoneDevice, inv?: Inventory | null): { label: string;
   if (owner.startsWith('operator:')) return { label: 'Dipegang operator', tone: 'warn' }
   if (device.status === 'BUSY' || (owner && !owner.startsWith('idle:'))) return { label: 'Agent bekerja', tone: 'agent', detail: device.lease ? `job ${device.lease.jobId.slice(0, 8)}` : null }
   if (device.status === 'OFFLINE') return { label: 'Tidak tersambung', tone: 'off', detail: 'Colok kabel USB dan buka kunci HP' }
-  if (device.status === 'ATTENTION' || device.status === 'ERROR') return { label: 'Perlu dicek', tone: 'warn', detail: device.lastError }
+  if (device.status === 'ATTENTION' || device.status === 'ERROR') return { label: 'Perlu dicek', tone: 'warn', detail: device.lastError?.replace(/^\[IG_(?:LOGOUT|REEL):\d+\] /, '') }
   return { label: device.queueCount ? `Siap · ${device.queueCount} antre` : 'Siap', tone: 'ok' }
 }
 
@@ -94,11 +97,17 @@ function AccountRow({ a, deviceId, onMap, busy }: { a: InvAccount; deviceId: str
   </li>
 }
 
-function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Discovered; onFocus: () => void }) {
+function PhoneBay({ device, info, onFocus, onChanged }: { device: PhoneDevice; info?: Discovered; onFocus: () => void; onChanged: () => void }) {
   const [inv, setInv] = useState<Inventory | null>(null)
   const [err, setErr] = useState('')
+  const [verifying, setVerifying] = useState<string | null>(null)
+  const requestId = useRef(0)
   const load = useCallback(async () => {
-    try { setInv((await api.get<Inventory>(`/android/devices/${device.id}/accounts`)).data) } catch { /* keep last */ }
+    const current = ++requestId.current
+    try {
+      const { data } = await api.get<Inventory>(`/android/devices/${device.id}/accounts`)
+      if (current === requestId.current) setInv(data)
+    } catch { /* keep last */ }
   }, [device.id])
   const running = inv?.scan?.state === 'running'
   useEffect(() => { void load(); const t = window.setInterval(load, running ? 1200 : 6000); return () => window.clearInterval(t) }, [load, running])
@@ -125,6 +134,31 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
     finally { setMapping(false) }
   }
 
+  const logoutHold = device.status === 'ATTENTION' && /^\[IG_(?:LOGOUT|REEL):\d+\] /.test(device.lastError || '')
+  const [checkingPhone, setCheckingPhone] = useState(false)
+  async function checkPhone() {
+    setCheckingPhone(true); setErr(''); setMapMsg('')
+    try {
+      const { data } = await api.post<{ device: PhoneDevice }>(`/android/devices/${device.id}/health`, { logoutHold: device.lastError })
+      if (data.device.status === 'READY') setMapMsg(device.lastError?.startsWith('[IG_REEL:') ? 'HP siap. Reel tetap perlu ditinjau.' : 'HP siap. Akun yang keluar tetap perlu login ulang dan verifikasi.')
+      else setErr('HP belum siap. Periksa koneksi dan profil Instagram yang terbuka.')
+    } catch {
+      setErr('HP belum siap. Tutup popup dan buka profil Instagram aktif di slot yang ditandai, lalu cek lagi.')
+    } finally { onChanged(); setCheckingPhone(false) }
+  }
+
+  async function verifyLogin(target: LoginTarget) {
+    setVerifying(target.id); setErr(''); setMapMsg('')
+    try {
+      const { data } = await api.post<{ detected: string }>(`/accounts/${target.id}/android/verify-identity`)
+      setMapMsg(`@${data.detected} sudah terverifikasi. Postingan yang dilewati tidak dikirim ulang.`)
+    } catch (error: unknown) {
+      const detail = (error as { response?: { data?: { detected?: string } } }).response?.data
+      setErr(detail?.detected ? `Yang aktif @${detail.detected}. Buka profil @${target.username} di ${slotName(target.userId)}, lalu verifikasi lagi.`
+        : `Belum bisa memverifikasi @${target.username}. Pastikan HP tersambung dan profil yang benar sudah terbuka di ${slotName(target.userId)}.`)
+    } finally { await load(); setVerifying(null) }
+  }
+
   async function scan() {
     setErr('')
     try { await api.post(`/android/devices/${device.id}/scan-accounts`); await load() }
@@ -138,8 +172,18 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
   const slotIds = [...new Set([...igSlots.map((s) => s.userId), ...scanned.keys()])].sort((a, b) => a - b)
   const present = (inv?.slots ?? []).flatMap((s) => s.accounts).filter((a) => !a.missing)
   const newCount = present.filter((a) => !a.rockbase).length
-  const readyCount = present.filter((a) => a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id).length
-  const unmappedCount = present.length - readyCount
+  const loginRequired = inv?.loginRequired ?? []
+  const checkSession = inv?.checkSession ?? []
+  const review = [...loginRequired, ...checkSession]
+  const sessionGroups = [
+    { label: 'Perlu login ulang', targets: loginRequired, title: `${loginRequired.length} akun perlu login ulang`,
+      hint: 'Posting dilewati. Login manual di HP ini, buka profilnya, lalu verifikasi.' },
+    { label: 'Periksa sesi', targets: checkSession, title: `Periksa sesi · ${checkSession.length} akun`,
+      hint: 'Akun tidak terlihat saat scan. Posting dilewati. Buka profil di HP ini, lalu verifikasi.' },
+  ]
+  const mappedCount = present.filter((a) => a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id).length
+  const unmappedCount = present.length - mappedCount
+  const readyCount = present.filter(a => a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id && a.rockbase.health === 'HEALTHY').length
 
   return <article className="grid grid-cols-[96px_1fr] gap-x-4 gap-y-5 rounded-[28px] border border-border bg-card/60 p-4 sm:grid-cols-[minmax(0,250px)_1fr] sm:gap-x-6 sm:p-6">
     {/* The handset on its dock */}
@@ -179,38 +223,56 @@ function PhoneBay({ device, info, onFocus }: { device: PhoneDevice; info?: Disco
       <div className="mt-4 flex flex-wrap items-end justify-between gap-3 border-t border-border pt-4 sm:mt-5 sm:pt-5">
         <div>
           <p className="font-display text-4xl font-semibold tabular-nums leading-none">{inv?.lastScanAt || inv?.total ? inv.total : '—'}
-            <span className="ml-2 align-middle font-sans text-base font-normal text-muted-foreground">akun Instagram</span></p>
+            <span className="ml-2 align-middle font-sans text-base font-normal text-muted-foreground">akun terdeteksi</span></p>
           <p className="mt-1.5 text-sm text-muted-foreground">
             {inv?.lastScanAt ? <><span className="text-patina">{readyCount} terhubung ke HP ini</span>{unmappedCount ? ` · ${unmappedCount} belum dipetakan${newCount ? ` (${newCount} baru)` : ''}` : ''} · discan {sejak(inv.lastScanAt)}</> : 'Belum pernah discan'}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-        {unmappedCount > 0 && !running && <Button onClick={() => map('all')} disabled={mapping || offline} className="gap-2">
+        {!logoutHold && unmappedCount > 0 && !running && <Button onClick={() => map('all')} disabled={mapping || offline || !!verifying} className="gap-2">
           {mapping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}Hubungkan {unmappedCount} akun ke HP ini</Button>}
-        <Button onClick={scan} variant={unmappedCount > 0 ? 'outline' : 'default'} disabled={offline || running || act.tone === 'agent'} className="gap-2">
+        {logoutHold ? <Button onClick={checkPhone} disabled={checkingPhone || mapping || running || !!verifying || !!device.lease} className="gap-2">
+          {checkingPhone ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+          {checkingPhone ? 'Mengecek HP…' : 'Sudah ditutup, cek HP'}
+        </Button> : <Button onClick={scan} variant={unmappedCount > 0 ? 'outline' : 'default'} disabled={offline || running || !!verifying || act.tone === 'agent'} className="gap-2">
           {running ? <Loader2 className="h-4 w-4 animate-spin" /> : inv?.lastScanAt ? <RefreshCw className="h-4 w-4" /> : <ScanSearch className="h-4 w-4" />}
           {running ? 'Sedang scan…' : inv?.lastScanAt ? 'Scan ulang' : 'Scan akun di HP ini'}
-        </Button>
+        </Button>}
         </div>
       </div>
-      {mapMsg && <p className="mt-3 rounded-lg border border-patina/30 bg-patina/10 p-2.5 text-sm">{mapMsg}</p>}
+      {mapMsg && <p role="status" className="mt-3 rounded-lg border border-patina/30 bg-patina/10 p-2.5 text-sm">{mapMsg}</p>}
       {(err || inv?.scan?.state === 'failed') && <p role="alert" className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-sm text-red-300">{err || inv?.scan?.error}</p>}
     </div>
 
     <div className="col-span-2 min-w-0 sm:col-span-1 sm:col-start-2">
+      {sessionGroups.map(({ label, targets, title, hint }) => targets.length > 0 && <section key={label} aria-label={label} className="mb-4 border-l-2 border-amber-400/70 pl-3 sm:pl-4">
+        <h4 className="font-semibold text-amber-300">{title}</h4>
+        <p className="mt-1 text-sm text-muted-foreground">{hint}</p>
+        <ul className="mt-1 divide-y divide-border">
+          {targets.map(target => <li key={target.id} className="flex items-center justify-between gap-3 py-2">
+            <div className="min-w-0 text-[15px] font-medium [overflow-wrap:anywhere]">@{target.username}
+              <span className="block text-sm font-normal text-muted-foreground sm:ml-3 sm:inline">{slotName(target.userId)}</span>
+            </div>
+            <Button size="sm" variant="outline" className="shrink-0" aria-label={`Verifikasi @${target.username}`}
+              disabled={!!verifying || mapping || running || device.status !== 'READY' || !!device.lease}
+              onClick={() => verifyLogin(target)}>{verifying === target.id ? 'Mengecek…' : 'Verifikasi'}</Button>
+          </li>)}
+        </ul>
+      </section>)}
       <div className="grid gap-5 lg:grid-cols-2">
         {slotIds.map((userId) => {
           const s = scanned.get(userId)
-          const present = s?.accounts.filter((a) => !a.missing) ?? []
+          const visible = s?.accounts.filter(a => !review.some(t => t.userId === userId && t.id === a.rockbase?.id)) ?? []
+          const present = visible.filter(a => !a.missing)
           const todo = present.filter((a) => !(a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id)).length
           return <section key={userId} className="min-w-0 rounded-2xl bg-white/[.025] px-4 pb-2 pt-3">
             <h4 className="flex items-baseline justify-between gap-3 pb-1.5">
               <span className="font-semibold">{slotName(userId, info?.users.find((u) => u.userId === userId)?.name)}
                 <span className="ml-2 font-normal text-muted-foreground">{s ? `${present.length} akun` : ''}</span></span>
-              {s ? <span className={cn('text-sm', todo ? 'text-amber-300' : 'text-patina')}>{!present.length ? 'Tidak ada akun' : todo ? `${todo} belum terhubung` : 'Semua terhubung'}</span>
+              {s ? <span className={cn('text-sm', todo ? 'text-amber-300' : 'text-patina')}>{!present.length ? null : todo ? `${todo} belum terhubung` : 'Terhubung'}</span>
                 : <span className="text-sm text-muted-foreground">Instagram terpasang</span>}
             </h4>
-            {s ? <ul className="divide-y divide-white/[.04]">{s.accounts.map((a) => <AccountRow key={a.username} a={a} deviceId={device.id} busy={mapping} onMap={(u, move) => map([u], move)} />)}</ul>
+            {s ? <ul className="divide-y divide-white/[.04]">{visible.map((a) => <AccountRow key={a.username} a={a} deviceId={device.id} busy={mapping || !!verifying} onMap={(u, move) => map([u], move)} />)}</ul>
               : <p className="py-3 text-sm text-muted-foreground">Scan untuk melihat akun di slot ini.</p>}
           </section>
         })}
@@ -249,7 +311,16 @@ export default function PhoneWall({ devices, onChanged }: { devices: PhoneDevice
   const [phones, setPhones] = useState<Discovered[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
-  const [focus, setFocus] = useState<PhoneDevice | null>(null)
+  const [params, setParams] = useSearchParams()
+  // Keep focus across a reload, but never restore a stale device or cover a control deep link.
+  const focus = params.has('device') ? null : devices.find(d => d.kind === 'PHYSICAL' && d.id === params.get('mirror'))
+  function setFocus(phone: PhoneDevice | null) {
+    const next = new URLSearchParams(params)
+    if (phone) next.set('mirror', phone.id)
+    else next.delete('mirror')
+    setControlMsg('')
+    setParams(next, { replace: true, preventScrollReset: true })
+  }
   const [fps, setFps] = useState<number | null>(null)
   const [controlMsg, setControlMsg] = useState('')
 
@@ -289,7 +360,8 @@ export default function PhoneWall({ devices, onChanged }: { devices: PhoneDevice
     </div>
     {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
 
-    {physical.map((device) => <PhoneBay key={device.id} device={device} info={device.adbSerial ? bySerial.get(device.adbSerial) : undefined} onFocus={() => { setControlMsg(''); setFocus(device) }} />)}
+    <CampaignMonitor />
+    {physical.map((device) => <PhoneBay key={device.id} onChanged={onChanged} device={device} info={device.adbSerial ? bySerial.get(device.adbSerial) : undefined} onFocus={() => setFocus(device)} />)}
     {unregistered.map((p) => <EmptySocket key={p.serial} phone={p} busy={busy === p.serial} onRegister={(name) => register(p.serial, name)} />)}
     {!unregistered.length && <EmptySocket />}
 
@@ -303,7 +375,7 @@ export default function PhoneWall({ devices, onChanged }: { devices: PhoneDevice
         </div>
         <div className="flex w-full max-w-xs flex-col gap-3 text-white sm:w-56">
           <div className="flex items-start justify-between">
-            <div><p className="font-display text-xl font-semibold">{focus.name}</p><p className="text-sm text-white/60">{activity(physical.find(d => d.id === focus.id) ?? focus).label}{fps !== null && <span className="ml-3 text-xs tabular-nums">{fps} fps</span>}</p></div>
+            <div><p className="font-display text-xl font-semibold">{focus.name}</p><p className="text-sm text-white/60">{activity(focus).label}{fps !== null && <span className="ml-3 text-xs tabular-nums">{fps} fps</span>}</p></div>
             <button type="button" aria-label="Tutup" autoFocus onClick={() => setFocus(null)} className="rounded-full p-1.5 hover:bg-white/10"><X className="h-5 w-5" /></button>
           </div>
           <p className="hidden text-sm text-white/60 sm:block">Ketuk layar untuk mengontrol HP. Kontrol terkunci saat agent bekerja.</p>

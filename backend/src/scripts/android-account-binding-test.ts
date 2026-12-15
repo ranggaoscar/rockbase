@@ -3,6 +3,11 @@ import express from 'express';
 import { PrismaClient } from '@prisma/client';
 import { authenticateToken } from '../middleware/auth';
 import accountRoutes from '../routes/accountRoutes';
+import { androidRuntime } from '../services/AndroidRuntimeService';
+import { androidIdentity } from '../services/AndroidIdentityService';
+import { AdbInstagramUiAdapter } from '../services/instagram/AdbInstagramUiAdapter';
+import { randomUUID } from 'crypto';
+import { androidDevices } from '../services/AndroidDeviceService';
 import { androidScheduler } from '../services/AndroidScheduler';
 
 async function main() {
@@ -40,6 +45,58 @@ async function main() {
     const pending = await androidScheduler.submit(account.id);
     assert.equal((await patch({ executionEngine: 'chromium', homeDeviceId: null })).status, 409);
     await prisma.androidJob.update({ where: { id: pending.id }, data: { status: 'SKIPPED' } });
+    await prisma.androidDevice.update({ where: { id: device.id }, data: { kind: 'PHYSICAL', status: 'READY' } });
+    await prisma.socialAccount.update({ where: { id: account.id }, data: {
+      username: 'fixture.login', androidUserId: 999, androidHealth: 'LOGIN_REQUIRED', androidLastVerifiedAt: null, androidVerifiedUsername: null } });
+    const adapter = AdbInstagramUiAdapter.prototype;
+    const original = [androidRuntime.health, androidIdentity.appInstalled, adapter.hasClearProfile, androidRuntime.resolveSerial, androidIdentity.verifyGuest, adapter.ensureInstagramForeground,
+      adapter.detectSecurityState, adapter.readActiveUsername] as const;
+    try {
+      androidRuntime.resolveSerial = async () => 'fixture';
+      androidIdentity.verifyGuest = async () => ({ ok: true, state: 'VERIFIED', detail: 'fixture' });
+      const hold = '[IG_LOGOUT:999] Instagram (Dual app): tutup pemberitahuan logout @fixture.login';
+      await prisma.androidDevice.update({ where: { id: device.id }, data: {
+        avdName: 'usb-TEST1234', persistentMarker: randomUUID(), status: 'ATTENTION', lastError: hold } });
+      androidRuntime.health = async () => true;
+      androidIdentity.appInstalled = async () => true;
+      let clear = false;
+      adapter.hasClearProfile = async function () {
+        assert.equal((this as any).transport.userId, 999);
+        return clear;
+      };
+      await assert.rejects(androidDevices.refresh(device.id, true), /Instagram hold/);
+      await assert.rejects(androidDevices.refresh(device.id, true, hold + ' stale'), /Instagram hold/);
+      await assert.rejects(androidDevices.refresh(device.id, true, hold), /active Instagram profile/);
+      assert.equal((await prisma.androidDevice.findUniqueOrThrow({ where: { id: device.id } })).status, 'ATTENTION');
+      clear = true;
+      assert.equal((await androidDevices.refresh(device.id, true, hold)).status, 'READY');
+      assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: account.id } })).androidHealth, 'LOGIN_REQUIRED');
+      const reelHold = '[IG_REEL:999] Periksa Reel';
+      await prisma.androidDevice.update({ where: { id: device.id }, data: { status: 'ATTENTION', lastError: reelHold } });
+      await assert.rejects(androidDevices.refresh(device.id, true, hold), /Instagram hold/);
+      clear = false;
+      await assert.rejects(androidDevices.refresh(device.id, true, reelHold), /active Instagram profile/);
+      clear = true;
+      assert.equal((await androidDevices.refresh(device.id, true, reelHold)).status, 'READY');
+      console.log('PASS phone check requires current logout/Reel hold and clear slot; account stays blocked');
+      let slot = -1;
+      adapter.ensureInstagramForeground = async function () { slot = (this as any).transport.userId; };
+      adapter.detectSecurityState = async () => 'OK';
+      adapter.readActiveUsername = async () => 'other.user';
+      const verify = () => fetch(base + '/android/verify-identity', { method: 'POST' });
+      assert.equal((await verify()).status, 409);
+      assert.equal(slot, 999);
+      assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: account.id } })).androidHealth, 'LOGIN_REQUIRED');
+      adapter.readActiveUsername = async () => 'fixture.login';
+      assert.equal((await verify()).status, 200);
+      assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: account.id } })).androidHealth, 'HEALTHY');
+      assert.equal(await prisma.androidAppAccount.count({ where: { deviceId: device.id, androidUserId: 999, missingSince: null, username: 'fixture.login' } }), 1);
+      assert.equal((await prisma.androidJob.findUniqueOrThrow({ where: { id: pending.id } })).status, 'SKIPPED');
+      console.log('PASS manual recovery: strict slot, wrong identity retains flag, exact match repairs inventory without replay');
+    } finally {
+      [androidRuntime.health, androidIdentity.appInstalled, adapter.hasClearProfile, androidRuntime.resolveSerial, androidIdentity.verifyGuest, adapter.ensureInstagramForeground,
+        adapter.detectSecurityState, adapter.readActiveUsername] = original;
+    }
     assert.equal((await patch({ executionEngine: 'chromium', homeDeviceId: null })).status, 200);
     assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: account.id } })).cookies, 'opaque-preserved-cookie-test');
     console.log('PASS binding API: invalid rejected, Android home bound, public health exposed, attention blocks, pending switch blocked, cookies preserved');

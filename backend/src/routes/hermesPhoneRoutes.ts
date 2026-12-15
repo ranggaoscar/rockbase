@@ -9,7 +9,7 @@
  *   POST /phones/:id/map             { usernames: [...] } | { all: true }
  *   POST /phone-posts                { accountId, caption, media: "/uploads/<file>", idempotencyKey, pace? }
  *   GET  /phone-posts/:id            job status
- *   POST /phone-posts/batch          { batchKey, pace?, startAt?, shuffle?, posts: [{ accountId, caption, media }] }
+ *   POST /phone-posts/batch          { batchKey, pace?, startAt?, shuffle?, allowPartial?, posts: [{ accountId, caption, media }] }
  *   GET  /phone-batches/:batchKey    plan + status of every post in the batch
  *
  * A phone post is queued on the account's home phone and runs under the device lease. Paced posts
@@ -18,8 +18,9 @@
  * Instagram, verifies the active username, builds the post and stops at the Share button unless
  * ANDROID_PUBLISH_APPROVED=true. Share is pressed at most once per job.
  */
+import { controlCampaign } from '../services/PhoneCampaignService';
 import { createHash } from 'crypto';
-import { promises as fs } from 'fs';
+import { inspectPhoneMedia, phoneMediaKind } from '../services/AndroidMediaService';
 import * as path from 'path';
 import { Router, Request, Response } from 'express';
 import { Prisma, PrismaClient } from '@prisma/client';
@@ -107,19 +108,15 @@ router.post('/phones/:id/map', async (req: Request, res: Response) => {
   } catch (error) { err(res, error); }
 });
 
-/** Resolve "/uploads/<file>" to a real PNG/JPEG inside the uploads directory, or throw. */
+/** Resolve "/uploads/<file>" to a real PNG/JPEG or MP4 inside the uploads directory, or throw. */
 async function resolveUpload(reference: unknown): Promise<{ file: string; sha256: string }> {
-  if (typeof reference !== 'string' || !/^\/uploads\/[A-Za-z0-9._-]+\.(png|jpe?g)$/i.test(reference)) {
-    throw new Error('media must be an "/uploads/<file>.png|jpg" reference (upload it first)');
+  if (typeof reference !== 'string' || !/^\/uploads\/[A-Za-z0-9._-]+\.(png|jpe?g|mp4)$/i.test(reference)) {
+    throw new Error('media must be an "/uploads/<file>.png|jpg|mp4" reference (upload it first)');
   }
   const file = path.resolve(uploadRoot, reference.slice('/uploads/'.length));
   if (path.dirname(file) !== uploadRoot) throw new Error('media must be inside uploads');
-  const image = await fs.readFile(file).catch(() => null);
-  if (!image) throw new Error('media file not found in uploads');
-  const jpeg = image.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
-  const png = image.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
-  if (image.length < 100 || (!jpeg && !png)) throw new Error('Only a single PNG or JPEG image is supported');
-  return { file, sha256: createHash('sha256').update(image).digest('hex') };
+  const { sha256 } = await inspectPhoneMedia(file);
+  return { file, sha256 };
 }
 
 /** The phone types captions with `input text`: printable ASCII, newlines allowed, ≤ 2200 chars. */
@@ -133,7 +130,7 @@ function captionProblem(caption: unknown): string | null {
   return null;
 }
 
-type PhoneReady = { account: Prisma.SocialAccountGetPayload<{ include: { homeDevice: true } }> & { homeDeviceId: string }; file: string; sha256: string };
+type PhoneReady = { skip?: 'SECURITY_LOGIN_REQUIRED' | 'ACCOUNT_MISSING'; account: Prisma.SocialAccountGetPayload<{ include: { homeDevice: true } }> & { homeDeviceId: string }; file: string; sha256: string };
 
 /** Everything a phone post needs before it may be queued; returns [status, message] on refusal. */
 async function preparePhonePost(accountId: unknown, caption: unknown, media: unknown): Promise<PhoneReady | [number, string]> {
@@ -144,15 +141,31 @@ async function preparePhonePost(accountId: unknown, caption: unknown, media: unk
   if (!account || account.platform !== 'Instagram' || account.executionEngine !== 'android' || !account.homeDeviceId || !account.homeDevice) {
     return [409, 'Account is not mapped to a phone; scan the phone and map it first'];
   }
-  if (account.androidHealth !== 'HEALTHY') return [409, `Account needs attention on its phone: ${account.androidHealthReason || account.androidHealth}`];
-  if (!account.homeDevice.enabled) return [409, 'Home phone is disabled'];
-  const stillLoggedIn = await prisma.androidAppAccount.findFirst({ where: { deviceId: account.homeDeviceId,
-    username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0, missingSince: null } });
-  if (!stillLoggedIn) return [409, `@${account.username} is no longer logged in on ${account.homeDevice.name} (last scan). Log it in on a phone, scan that phone and map it.`];
+  const skipLogin = account.androidHealth === 'LOGIN_REQUIRED';
+  if (!skipLogin && account.androidHealth !== 'HEALTHY') return [409, `Account needs attention on its phone: ${account.androidHealthReason || account.androidHealth}`];
+  if (!skipLogin && !account.homeDevice.enabled) return [409, 'Home phone is disabled'];
+  const inventory = await prisma.androidAppAccount.findUnique({ where: { deviceId_androidUserId_username: {
+    deviceId: account.homeDeviceId, username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0,
+  } }, select: { missingSince: true } });
+  if (!skipLogin && !inventory) return [409, `No scan for @${account.username} on this phone and slot. Scan the phone and check the mapping.`];
   try {
     const { file, sha256 } = await resolveUpload(media);
-    return { account: account as PhoneReady['account'], file, sha256 };
+    return { account: account as PhoneReady['account'], file, sha256,
+      skip: skipLogin ? 'SECURITY_LOGIN_REQUIRED' : inventory?.missingSince ? 'ACCOUNT_MISSING' : undefined };
   } catch (error) { return [400, error instanceof Error ? error.message : String(error)]; }
+}
+
+function sessionSkip(account: PhoneReady['account'], verificationResult: NonNullable<PhoneReady['skip']>) {
+  return { status: 'SKIPPED', verificationResult, finishedAt: new Date(),
+    reason: verificationResult === 'ACCOUNT_MISSING'
+      ? `@${account.username} tidak terlihat saat scan. Periksa sesi di HP. Posting dilewati.`
+      : `@${account.username} perlu login ulang di HP. Posting dilewati.` };
+}
+
+const reelNotice = 'Reels are preparation-only. Review the original audio decision manually; RockBase will not publish a Reel.';
+function phoneJob<T extends { mediaPath: string | null }>(row: T) {
+  const { mediaPath, ...job } = row;
+  return { ...job, mediaKind: phoneMediaKind(mediaPath) };
 }
 
 const wibTime = (at: Date) => new Date(at.getTime() + 7 * 3600_000).toISOString().replace('T', ' ').slice(0, 16);
@@ -172,23 +185,28 @@ router.post('/phone-posts', async (req: Request, res: Response) => {
     const existing = await prisma.androidJob.findUnique({ where: { idempotencyKey: key } });
     if (existing) {
       if (existing.accountId !== accountId || existing.caption !== caption || existing.mediaSha256 !== sha256) { res.status(409).json({ error: 'idempotencyKey already used for a different phone post' }); return; }
-      res.json({ job: existing, reused: true, publishApproved: publishApproved() }); return;
+      res.json({ job: phoneJob(existing), reused: true, publishApproved: publishApproved() }); return;
     }
     let job;
     try {
       // The agent request is the approval to prepare. Publishing still needs ANDROID_PUBLISH_APPROVED.
       job = await prisma.androidJob.create({ data: { accountId, deviceId: account.homeDeviceId, type: 'ANDROID_IMAGE_POST', status: 'QUEUED',
-        approvedAt: new Date(), caption, mediaPath: file, mediaSha256: sha256, idempotencyKey: key, pace } });
+        approvedAt: new Date(), caption, mediaPath: file, mediaSha256: sha256, idempotencyKey: key, pace,
+        ...(ready.skip ? sessionSkip(account, ready.skip) : {}) } });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const dup = await prisma.androidJob.findUnique({ where: { idempotencyKey: key } });
-        res.json({ job: dup, reused: true, publishApproved: publishApproved() }); return;
+        if (!dup || dup.accountId !== accountId || dup.caption !== caption || dup.mediaSha256 !== sha256) {
+          res.status(409).json({ error: 'idempotencyKey already used for a different phone post' }); return;
+        }
+        res.json({ job: phoneJob(dup), reused: true, publishApproved: publishApproved() }); return;
       }
       throw error;
     }
+    if (job.status === 'SKIPPED') { res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(), message: job.reason }); return; }
     void (await import('../queue/androidDeviceWorker')).enqueueAndroidJob(job.id).catch((e) => console.error('Phone post enqueue failed:', e));
-    res.status(202).json({ job, reused: false, publishApproved: publishApproved(),
-      message: publishApproved() ? 'Queued on the phone; it will publish once.' : 'Queued on the phone; it stops at the Share screen (publish approval is off).' });
+    res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(),
+      message: phoneMediaKind(file) === 'REEL' ? reelNotice : publishApproved() ? 'Queued on the phone; it will publish once.' : 'Queued on the phone; it stops at the Share screen (publish approval is off).' });
   } catch (error) { err(res, error, 500); }
 });
 
@@ -207,37 +225,45 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
     const existing = await prisma.androidJob.findMany({ where: { batchId }, select: { id: true } });
     if (existing.length) { res.json({ ...(await batchView(batchId)), reused: true }); return; }
 
-    // Validate everything first: a batch is queued whole or not at all.
-    const errors: { index: number; accountId: unknown; error: string }[] = [];
+    // Validation is atomic unless the caller explicitly accepts partial admission.
+    const errors: { index: number; accountId: string | null; error: string }[] = [];
     const ready: PhoneReady[] = [];
     const seen = new Set<string>();
     for (const [index, post] of posts.entries()) {
       const out = await preparePhonePost(post?.accountId, post?.caption, post?.media);
-      if (Array.isArray(out)) { errors.push({ index, accountId: post?.accountId, error: out[1] }); continue; }
+      if (Array.isArray(out)) { errors.push({ index, accountId: typeof post?.accountId === 'string' ? post.accountId.slice(0, 128) : null, error: out[1] }); continue; }
       if (seen.has(out.account.id)) { errors.push({ index, accountId: out.account.id, error: 'the same account appears twice in this batch' }); continue; }
       seen.add(out.account.id);
       ready.push({ ...out, caption: post.caption } as PhoneReady & { caption: string });
     }
-    if (errors.length) { res.status(400).json({ error: 'Batch refused; nothing was queued', errors }); return; }
+    if (errors.length && (body.allowPartial !== true || !ready.length)) { res.status(400).json({ error: 'Batch refused; nothing was queued', errors }); return; }
 
     const warnings: string[] = [];
+    const hasReel = ready.some(item => !item.skip && phoneMediaKind(item.file) === 'REEL');
+    if (hasReel) warnings.push(reelNotice);
     const sameCaption = new Map<string, number>(); const sameMedia = new Map<string, number>();
     for (const item of ready as (PhoneReady & { caption: string })[]) {
       sameCaption.set(item.caption.trim(), (sameCaption.get(item.caption.trim()) ?? 0) + 1);
       sameMedia.set(item.sha256, (sameMedia.get(item.sha256) ?? 0) + 1);
     }
     if ([...sameCaption.values()].some((n) => n > 1)) warnings.push('Some accounts get the exact same caption; vary captions per account so the posts do not look coordinated.');
-    if ([...sameMedia.values()].some((n) => n > 1)) warnings.push('Some accounts get the exact same image file; vary the crop/edit or image per account.');
+    if ([...sameMedia.values()].some((n) => n > 1)) warnings.push('Some accounts get the exact same media file; vary the media per account.');
 
     // Plan each phone separately (one account at a time per phone), in random order by default.
+    const rows: Prisma.AndroidJobCreateManyInput[] = [];
     const byPhone = new Map<string, (PhoneReady & { caption: string })[]>();
     for (const item of ready as (PhoneReady & { caption: string })[]) {
+      if (item.skip) {
+        rows.push({ accountId: item.account.id, deviceId: item.account.homeDeviceId, type: 'ANDROID_IMAGE_POST',
+          caption: item.caption, mediaPath: item.file, mediaSha256: item.sha256, idempotencyKey: `android-image:${batchId}:${item.account.id}`,
+          pace, batchId, ...sessionSkip(item.account, item.skip) });
+        continue;
+      }
       const list = byPhone.get(item.account.homeDeviceId) ?? [];
       list.push(item); byPhone.set(item.account.homeDeviceId, list);
     }
     const now = new Date();
     const start = startAt > now ? startAt : now;
-    const rows: Prisma.AndroidJobCreateManyInput[] = [];
     for (const [deviceId, list] of byPhone) {
       if (body.shuffle !== false) list.sort(() => Math.random() - 0.5);
       const times = planPhoneQueue(list.length, { pace, start });
@@ -245,28 +271,63 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
         caption: item.caption, mediaPath: item.file, mediaSha256: item.sha256, idempotencyKey: `android-image:${batchId}:${item.account.id}`,
         notBefore: times[i], pace, batchId }));
     }
-    await prisma.$transaction(rows.map((data) => prisma.androidJob.create({ data })));
+    // Keep rejected indexes alongside the original decision, even if account health later changes.
+    try {
+      await prisma.$transaction([
+        prisma.idempotencyRecord.create({ data: {
+          scope: 'android-phone-batch', key: batchId, status: 'COMPLETED',
+          requestHash: createHash('sha256').update(JSON.stringify(body)).digest('hex'),
+          resourceType: 'android_batch', resourceId: batchId, resultReference: errors,
+        } }),
+        ...rows.map((data) => prisma.androidJob.create({ data })),
+      ]);
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+      const prior = await batchView(batchId);
+      if (!prior.plan.length) throw error;
+      res.json({ ...prior, reused: true }); return;
+    }
     const { enqueueAndroidJob } = await import('../queue/androidDeviceWorker');
-    const jobs = await prisma.androidJob.findMany({ where: { batchId }, select: { id: true, notBefore: true } });
+    const jobs = await prisma.androidJob.findMany({ where: { batchId, status: 'QUEUED' }, select: { id: true, notBefore: true } });
     for (const job of jobs) void enqueueAndroidJob(job.id, Math.max(0, (job.notBefore?.getTime() ?? 0) - Date.now())).catch((e) => console.error('Batch enqueue failed:', e));
     res.status(202).json({ ...(await batchView(batchId)), reused: false, warnings,
-      message: publishApproved() ? 'Queued; each phone publishes one account at a time.' : 'Queued; each post stops at the Share screen (publish approval is off).' });
+      message: !jobs.length ? 'No posts queued; check the skipped accounts.' : hasReel ? 'Queued; only approved photo jobs can publish. Reels require manual review.' : publishApproved() ? 'Queued; each phone publishes one account at a time.' : 'Queued; each post stops at the Share screen (publish approval is off).' });
   } catch (error) { err(res, error, 500); }
 });
 
 async function batchView(batchId: string) {
   const jobs = await prisma.androidJob.findMany({ where: { batchId }, orderBy: [{ notBefore: 'asc' }],
-    select: { id: true, status: true, reason: true, notBefore: true, startedAt: true, finishedAt: true, publishBoundaryAt: true, pace: true,
+    select: { id: true, mediaPath: true, status: true, verificationResult: true, reason: true, notBefore: true, startedAt: true, finishedAt: true, publishBoundaryAt: true, pace: true,
       account: { select: { id: true, username: true } }, device: { select: { id: true, name: true } } } });
+  const admission = await prisma.idempotencyRecord.findUnique({
+    where: { scope_key: { scope: 'android-phone-batch', key: batchId } }, select: { resultReference: true },
+  });
   const counts: Record<string, number> = {};
   for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1;
   const last = jobs.reduce<Date | null>((max, j) => (j.notBefore && (!max || j.notBefore > max) ? j.notBefore : max), null);
   return {
-    batchId, pace: jobs[0]?.pace ?? null, publishApproved: publishApproved(), counts,
+    batchId, rejected: admission?.resultReference ?? [], pace: jobs[0]?.pace ?? null, publishApproved: publishApproved(), counts,
     lastPlannedStartWib: last ? wibTime(last) : null,
-    plan: jobs.map((j) => ({ jobId: j.id, accountId: j.account.id, username: j.account.username, phone: j.device.name, status: j.status,
-      plannedStartWib: j.notBefore ? wibTime(j.notBefore) : null, reason: j.reason, publishedAt: j.publishBoundaryAt, finishedAt: j.finishedAt })),
+    plan: jobs.map((j) => ({ jobId: j.id, mediaKind: phoneMediaKind(j.mediaPath), accountId: j.account.id, username: j.account.username, phone: j.device.name, status: j.status,
+      verificationResult: j.verificationResult, plannedStartWib: j.notBefore ? wibTime(j.notBefore) : null, reason: j.reason, publishBoundaryAt: j.publishBoundaryAt,
+      publishedAt: j.status === 'COMPLETED' ? j.publishBoundaryAt : null, finishedAt: j.finishedAt })),
   };
+}
+
+// Persist state before replying: old BullMQ deliveries and a restarted worker cannot wake paused rows.
+// Interrupted editors require a human check. Never rewind a crossed boundary, even on resume.
+for (const action of ['pause', 'resume'] as const) {
+  router.post(`/phone-batches/:batchKey/${action}`, async (req: Request, res: Response) => {
+    try {
+      const key = String(req.params.batchKey);
+      if (!/^[a-zA-Z0-9_:-]{8,100}$/.test(key)) { res.status(400).json({ error: 'Invalid batch key' }); return; }
+      const batchId = `agent-batch:${key}`;
+      await controlCampaign(prisma, batchId, action);
+      const view = await batchView(batchId);
+      if (!view.plan.length) { res.status(404).json({ error: 'Batch not found' }); return; }
+      res.json(view);
+    } catch (error) { err(res, error, 500); }
+  });
 }
 
 router.get('/phone-batches/:batchKey', async (req: Request, res: Response) => {
@@ -280,9 +341,9 @@ router.get('/phone-batches/:batchKey', async (req: Request, res: Response) => {
 router.get('/phone-posts/:id', async (req: Request, res: Response) => {
   try {
     const job = await prisma.androidJob.findUnique({ where: { id: String(req.params.id) },
-      select: { id: true, accountId: true, deviceId: true, status: true, reason: true, result: true, createdAt: true, startedAt: true, finishedAt: true, publishBoundaryAt: true, notBefore: true, pace: true, batchId: true } });
+      select: { id: true, mediaPath: true, accountId: true, deviceId: true, status: true, verificationResult: true, reason: true, result: true, createdAt: true, startedAt: true, finishedAt: true, publishBoundaryAt: true, notBefore: true, pace: true, batchId: true } });
     if (!job) { res.status(404).json({ error: 'Phone post not found' }); return; }
-    res.json({ job });
+    res.json({ job: phoneJob(job) });
   } catch (error) { err(res, error, 500); }
 });
 

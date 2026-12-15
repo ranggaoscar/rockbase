@@ -3,7 +3,7 @@ import { promisify } from 'util';
 import { androidAdbPath } from '../AndroidIdentityService';
 import { androidRuntime } from '../AndroidRuntimeService';
 import { isAdbSerial } from '../androidSerial';
-import { parseUiXml, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
+import { AdbInstagramUiAdapter, setupDecline, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
 
 /**
  * Read-only inventory of the Instagram accounts logged in on one Android user (app slot).
@@ -17,7 +17,7 @@ import { parseUiXml, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
 const ID = (name: string) => `com.instagram.android:id/${name}`;
 const USERNAME_RE = /^[A-Za-z0-9._]{1,30}$/;
 /** Rows that end the switcher list (Indonesian + English UI). */
-const SHEET_END = /^(Buka Pusat Akun|Tambahkan WhatsApp|Tambahkan akun|Add account|Go to Accounts Center|Logo Meta|Meta logo)/i;
+const SHEET_END = /^(Buka Pusat Akun|Buka pengaturan Akun Meta|Tambahkan WhatsApp|Tambahkan akun|Add account|Go to Accounts Center|Logo Meta|Meta logo)/i;
 const SHEET_CLOSE = /^(Tutup|Close)$/i;
 /** Dismiss buttons of Instagram's own promo dialogs ("Selesaikan penyiapan akun Anda" → "Lain kali"). */
 const LATER = /^(Lain kali|Nanti saja|Bukan sekarang|Not now|Later)$/i;
@@ -80,20 +80,19 @@ export class AdbScanTransport implements ScanTransport {
     const { stdout } = await runFile(androidAdbPath(), ['-s', this.serial, ...args], { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
     return String(stdout);
   }
-  launch(userId: number) { return androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, userId); }
+  private adapter?: AdbInstagramUiAdapter;
+  launch(userId: number) {
+    this.adapter = new AdbInstagramUiAdapter(this.serial, undefined, userId);
+    return androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, userId);
+  }
   async focusedUser() {
     const out = await this.adb(['shell', 'dumpsys', 'window']).catch(() => '');
     const m = /mCurrentFocus=Window\{[^}]*?\s+u(\d+)\s+([\w.]+)\//.exec(out);
     return m && m[2] === INSTAGRAM_PACKAGE ? Number(m[1]) : null;
   }
   async dump() {
-    const remote = '/sdcard/rockbase-scan-dump.xml';
-    // Delete first: a failed dump ("could not get idle state") must never return the previous screen.
-    const out = await this.adb(['shell', `rm -f ${remote}; uiautomator dump ${remote}`]);
-    if (!/dumped to/i.test(out)) throw new Error(`UI hierarchy unavailable: ${out.trim().split(/\r?\n/).pop() || 'no output'}`);
-    const xml = await this.adb(['shell', 'cat', remote]);
-    await this.adb(['shell', 'rm', '-f', remote]).catch(() => undefined);
-    return parseUiXml(xml);
+    if (!this.adapter) throw new Error('Scan slot not selected');
+    return this.adapter.dumpHierarchy();
   }
   async tap(x: number, y: number) { await this.adb(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]); }
   async swipeUp() { await this.adb(['shell', 'input', 'swipe', '540', '1900', '540', '1000', '600']); }
@@ -124,9 +123,8 @@ export class InstagramAccountScanner {
       if (screen === 'LOGIN') return fail('Instagram shows a login screen in this slot');
       if (screen === 'SWITCHER') { step('Tutup daftar akun yang masih terbuka'); await this.transport.back(); }
       else if (screen === 'PROMO') {
-        const later = nodes.find((n) => n.clickable && LATER.test(n.text || n.contentDesc))
-          || nodes.find((n) => n.resourceId === ID('igds_headline_secondary_action_text_button'));
-        if (!later) return fail('Instagram dialog without a dismiss button');
+        const later = setupDecline(nodes);
+        if (!later || steps.includes('Tutup popup Instagram (Lain kali)')) return fail('Unconfirmed Instagram overlay');
         step('Tutup popup Instagram (Lain kali)'); await this.transport.tap(later.center.x, later.center.y);
       } else if (screen === 'MAIN') {
         const profile = nodes.find((n) => n.resourceId === ID('profile_tab'))!;
@@ -148,18 +146,20 @@ export class InstagramAccountScanner {
     await this.transport.tap(title.center.x, title.center.y);
     await sleep(this.pauseMs * 1.5);
     const found: string[] = [];
-    let reachedEnd = false;
+    let reachedEnd = false, stagnant = 0;
     for (let page = 0; page < 12 && !reachedEnd; page++) {
       const sheet = await this.transport.dump();
       if (classifyScreen(sheet) !== 'SWITCHER') {
-        if (page === 0) return { userId, ok: true, activeUsername: active, usernames: [active], reason: 'No account switcher: single account in this slot', steps };
-        break;
+        if (classifyScreen(sheet) !== 'OWN_PROFILE') return fail('Account list blocked by another screen');
+        if (!found.includes(active)) found.unshift(active);
+        return { userId, ok: true, activeUsername: active, usernames: found, reason: 'Account list not confirmed', steps };
       }
       const parsed = parseSwitcher(sheet);
       const before = found.length;
       for (const name of parsed.usernames) if (!found.includes(name)) found.push(name);
       reachedEnd = parsed.reachedEnd;
-      if (reachedEnd || (page > 0 && found.length === before)) break;
+      stagnant = found.length === before ? stagnant + 1 : 0;
+      if (reachedEnd || stagnant >= 2 || page === 11) break;
       step(`Gulir daftar (${found.length} akun)`);
       await this.transport.swipeUp();
       await sleep(this.pauseMs);
@@ -169,7 +169,9 @@ export class InstagramAccountScanner {
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.transport.back();
       await sleep(this.pauseMs);
-      if (classifyScreen(await this.transport.dump()) !== 'SWITCHER') break;
+      const after = classifyScreen(await this.transport.dump());
+      if (after === 'OWN_PROFILE') break;
+      if (attempt || after !== 'SWITCHER') return fail('Account list did not close to the profile');
     }
     if (!found.includes(active)) found.unshift(active);
     return { userId, ok: true, activeUsername: active, usernames: found, reason: reachedEnd ? null : 'End of the account list was not confirmed', steps };

@@ -58,8 +58,13 @@ export interface InstagramUiAdapter {
   readActiveUsername(): Promise<string | null>;
   /** Optional (multi-account app slots): make `username` the active account; false when not present. */
   switchAccount?(username: string): Promise<boolean>;
-  openCreatePost(): Promise<void>;
-  /** Select exactly the staged image; refuses anything that is not a single selected image. */
+  /** After a named sign-out during switching only; true if the previous profile is usable again. */
+  recoverSwitchLogout?(target: string, previous: string): Promise<boolean>;
+  /** Production calls bind the final profile check to the job, including after feed navigation. */
+  openCreatePost(expectedUsername?: string): Promise<void>;
+  /** Only the current, unshared Reel behind the recognized audio sheet can be discarded. */
+  discardBlockedReel?(username: string): Promise<boolean>;
+  /** Select exactly one staged photo or video. */
   selectStagedImage(remotePath: string): Promise<InstagramImageSelection>;
   enterCaption(caption: string): Promise<void>;
   /** Navigate until the final Share button is reachable — without pressing it. */
@@ -113,6 +118,14 @@ export class InstagramScreenExpectationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'InstagramScreenExpectationError';
+  }
+}
+
+export class InstagramReelReviewError extends InstagramScreenExpectationError {
+  constructor(readonly audio = true) {
+    super(audio ? 'Tinjau izin audio asli untuk Meta AI secara manual. Kedua pilihan langsung membagikan Reel. Belum diposting.'
+      : 'Reel perlu diperiksa manual. Publikasi otomatis Reel belum aktif.');
+    this.name = 'InstagramReelReviewError';
   }
 }
 

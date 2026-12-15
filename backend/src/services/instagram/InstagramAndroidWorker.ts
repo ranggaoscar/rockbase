@@ -2,10 +2,10 @@ import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import { PrismaClient } from '@prisma/client';
 import { logActivity } from '../ActivityLogService';
-import { androidMedia } from '../AndroidMediaService';
-import { paceProfile, randomIn } from '../PhonePostPacing';
+import { androidMedia, phoneMediaKind } from '../AndroidMediaService';
+import { paceProfile, randomIn, wibDayStart } from '../PhonePostPacing';
 import {
-  InstagramIdentityMismatchError, InstagramPublishNotApprovedError, InstagramScreenExpectationError,
+  InstagramIdentityMismatchError, InstagramPublishNotApprovedError, InstagramReelReviewError, InstagramScreenExpectationError,
   InstagramSecurityError, InstagramUiAdapter, InstagramUiNotInspectedError,
 } from './InstagramUiAdapter';
 
@@ -13,6 +13,7 @@ export type InstagramOutcomeStatus =
   | 'COMPLETED' | 'FAILED' | 'AMBIGUOUS' | 'NEEDS_ATTENTION' | 'SKIPPED' | 'READY_FOR_REAL_POST';
 
 export interface InstagramJobOutcome {
+  deviceAttention?: string;
   status: InstagramOutcomeStatus;
   reason?: string;
   result?: Record<string, unknown>;
@@ -34,7 +35,7 @@ const normalized = (username: string) => username.trim().replace(/^@/, '').toLow
  * Safety contract:
  * - identity must MATCH the account bound to the job; anything else is NEEDS_ATTENTION, no post;
  * - login walls / checkpoints / security prompts are NEVER bypassed: stop, one evidence artifact,
- *   NEEDS_ATTENTION, no retries;
+ *   SKIPPED for sign-out, NEEDS_ATTENTION otherwise, no retries;
  * - preparation-only by default: the flow stops at READY_FOR_REAL_POST with the post fully built on
  *   the final Share screen and Share never pressed. Crossing the boundary additionally requires
  *   ANDROID_PUBLISH_APPROVED=true (an explicit operator publish approval);
@@ -90,6 +91,12 @@ export class InstagramAndroidWorker {
     if (account.executionEngine !== 'android' || account.homeDeviceId !== job.deviceId) {
       return { status: 'SKIPPED', reason: 'Android account requires its original home device' };
     }
+    if (account.androidHealth === 'LOGIN_REQUIRED') {
+      const reason = `@${account.username} perlu login ulang di HP. Posting dilewati.`;
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: job.status, publishBoundaryAt: null },
+        data: { status: 'SKIPPED', reason, verificationResult: 'SECURITY_LOGIN_REQUIRED', finishedAt: new Date() } });
+      return { status: 'SKIPPED', reason };
+    }
     if (!job.mediaPath || !job.caption || !job.mediaSha256) {
       return this.failBeforeShare(job, 'Draft is missing media or caption');
     }
@@ -100,19 +107,31 @@ export class InstagramAndroidWorker {
       return this.failBeforeShare(job, 'Media changed since approval (sha256 mismatch); create a new draft');
     }
 
-    await this.prisma.androidJob.update({ where: { id: jobId },
+    const eligible = { id: jobId, status: { in: ['QUEUED', 'RUNNING'] }, publishBoundaryAt: null };
+    if (await this.prisma.androidJob.count({ where: { accountId: account.id, id: { not: jobId }, publishBoundaryAt: { gte: wibDayStart(new Date()) } } })) {
+      const reason = 'Daily limit reached: Share already attempted today (WIB)';
+      await this.prisma.androidJob.updateMany({ where: eligible, data: { status: 'SKIPPED', reason, finishedAt: new Date() } });
+      return { status: 'SKIPPED', reason };
+    }
+    const started = await this.prisma.androidJob.updateMany({ where: eligible,
       data: { status: 'RUNNING', startedAt: new Date(), attempts: { increment: 1 }, reason: null } });
 
+    if (!started.count) return { status: 'SKIPPED', reason: 'Job is no longer runnable' };
+    const mediaKind = phoneMediaKind(job.mediaPath);
     let staged: { remote: string } | null = null;
+    let targetIdentified = false;
+    let composingReel = false;
+    let failedSwitch: { target: string; previous: string } | undefined;
     try {
       await this.adapter.beginSession?.();
       // 1. Media staging (checksum verified against the device copy inside the stager).
-      staged = await this.media.stage(this.serial, jobId, job.mediaPath);
+      staged = await this.media.stage(this.serial, jobId, job.mediaPath, job.mediaSha256);
+      if (phoneMediaKind(staged.remote) !== mediaKind) throw new InstagramScreenExpectationError('Unexpected staged media type');
       this.activity(job.account.workspaceId, job.accountId, jobId, 'stage', 'completed', { remote: staged.remote });
 
       // 2. Foreground Instagram and class the screen before doing anything else.
       await this.adapter.ensureInstagramForeground();
-      await this.assertNoSecurityPrompt('foreground');
+      await this.assertNoSecurityPrompt(jobId, 'foreground');
 
       // 3. Identity verification — only a MATCH may proceed.
       const detectedRaw = await this.adapter.readActiveUsername();
@@ -126,10 +145,20 @@ export class InstagramAndroidWorker {
       // A phone slot can hold several accounts: switch to the job's account through Instagram's own
       // account switcher, then read the identity again. Only an exact title match counts.
       if (normalized(detected) !== normalized(expected) && this.adapter.switchAccount) {
-        const switched = await this.adapter.switchAccount(expected).catch(() => false);
+        let switchError: string | null = null;
+        let switched = false;
+        try { switched = await this.adapter.switchAccount(expected); } catch (e: unknown) {
+          // switchAccount reports LOGIN_REQUIRED only for the exact requested profile.
+          if (e instanceof InstagramSecurityError && e.securityState === 'LOGIN_REQUIRED' && normalized(expected) === normalized(account.username)) {
+            targetIdentified = true;
+            failedSwitch = { target: expected, previous: detected };
+          }
+          if (e instanceof InstagramScreenExpectationError || e instanceof InstagramSecurityError) throw e;
+          switchError = e instanceof Error ? e.message : String(e);
+        }
         const reread = switched ? await this.adapter.readActiveUsername() : null;
         if (reread) detected = reread.replace(/^@/, '');
-        this.activity(account.workspaceId, account.id, jobId, 'switch-account', switched ? 'completed' : 'not-found', { from: detectedRaw, to: expected, now: detected });
+        this.activity(account.workspaceId, account.id, jobId, 'switch-account', switched ? 'completed' : 'not-found', { from: detectedRaw, to: expected, now: detected, error: switchError });
       }
       if (normalized(detected) !== normalized(expected)) {
         const error = new InstagramIdentityMismatchError(detected, expected);
@@ -140,6 +169,7 @@ export class InstagramAndroidWorker {
         this.activity(account.workspaceId, account.id, jobId, 'identity', 'mismatch', { detected, expected });
         return { status: 'NEEDS_ATTENTION', reason: error.message };
       }
+      targetIdentified = true;
       await this.prisma.socialAccount.update({ where: { id: account.id },
         data: { androidVerifiedUsername: detected, androidLastVerifiedAt: new Date(), androidHealth: 'HEALTHY', androidHealthReason: null } });
       this.activity(account.workspaceId, account.id, jobId, 'identity', 'completed', { detected });
@@ -149,24 +179,30 @@ export class InstagramAndroidWorker {
       const pace = paceProfile(job.pace);
       if (pace && this.adapter.browseFeed) {
         const warm = await this.adapter.browseFeed({ durationMs: randomIn(pace.warmupMs, this.random) });
-        await this.assertNoSecurityPrompt('warmup');
+        await this.assertNoSecurityPrompt(jobId, 'warmup');
         this.activity(account.workspaceId, account.id, jobId, 'warmup', 'completed', { seconds: Math.round(warm.ms / 1000), swipes: warm.swipes });
       }
       // Post counter before anything is built: the publication check compares against it.
-      const postCountBefore = this.adapter.readPostCount ? await this.adapter.readPostCount().catch(() => null) : null;
+      const postCountBefore = this.adapter.readPostCount ? await this.adapter.readPostCount().catch((error) => {
+        if (error instanceof InstagramScreenExpectationError || error instanceof InstagramSecurityError) throw error;
+        return null;
+      }) : null;
 
       // 4. Build the post, checking for security surfaces after every navigation step.
-      await this.adapter.openCreatePost();
-      await this.assertNoSecurityPrompt('create-post');
+      composingReel = mediaKind === 'REEL';
+      await this.adapter.openCreatePost(expected);
+      await this.assertNoSecurityPrompt(jobId, 'create-post');
       const selection = await this.adapter.selectStagedImage(staged.remote);
-      await this.assertNoSecurityPrompt('select-image');
+      await this.assertNoSecurityPrompt(jobId, 'select-image');
       this.activity(account.workspaceId, account.id, jobId, 'select-image', 'completed', {
         selectedTile: selection.selectedTile, selectedImageCount: selection.selectedImageCount,
       });
       await this.adapter.enterCaption(job.caption);
-      await this.assertNoSecurityPrompt('caption');
+      await this.assertNoSecurityPrompt(jobId, 'caption');
       await this.adapter.reachPublishBoundary();
-      await this.assertNoSecurityPrompt('share-screen');
+      // No verified, consent-free Reel publish button yet.
+      if (mediaKind === 'REEL') throw new InstagramReelReviewError(false);
+      await this.assertNoSecurityPrompt(jobId, 'share-screen');
 
       // 5. Preparation-only stop: the post is built up to the final Share screen and nothing is
       //    published. Share is a separate, explicitly approved decision.
@@ -214,14 +250,23 @@ export class InstagramAndroidWorker {
         return { status: 'READY_FOR_REAL_POST', result };
       }
 
-      await this.prisma.androidJob.updateMany({ where: { id: jobId, publishBoundaryAt: null }, data: { status: 'READY_TO_PUBLISH' } });
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null }, data: { status: 'READY_TO_PUBLISH' } });
       this.activity(account.workspaceId, account.id, jobId, 'publish-boundary', 'ready', {});
 
       // 6. Cross the boundary exactly once (atomic claim; losers never press Share).
       const crossedAt = new Date();
-      const crossed = await this.prisma.androidJob.updateMany({ where: { id: jobId, publishBoundaryAt: null },
+      // One conditional SQL update arbitrates both duplicate delivery and distinct jobs for the same account.
+      const crossed = await this.prisma.androidJob.updateMany({ where: {
+        id: jobId, accountId: account.id, status: 'READY_TO_PUBLISH', publishBoundaryAt: null,
+        account: { androidJobs: { none: { publishBoundaryAt: { gte: wibDayStart(crossedAt) } } } },
+      },
         data: { status: 'PUBLISHING', publishBoundaryAt: crossedAt } });
       if (!crossed.count) {
+        const reason = 'Daily limit reached during preparation; inspect the draft before continuing';
+        await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'READY_TO_PUBLISH', publishBoundaryAt: null },
+          data: { status: 'NEEDS_ATTENTION', reason, finishedAt: new Date() } });
+        const current = await this.prisma.androidJob.findUnique({ where: { id: jobId } });
+        if (current && !current.publishBoundaryAt) return { status: 'NEEDS_ATTENTION', reason: current.reason || 'Job interrupted' };
         return { status: 'AMBIGUOUS', reason: 'Another attempt crossed the publish boundary first; Share was not pressed again' };
       }
       this.activity(account.workspaceId, account.id, jobId, 'publish', 'boundary-crossed', { publishBoundaryAt: crossedAt.toISOString() });
@@ -261,6 +306,42 @@ export class InstagramAndroidWorker {
       return { status: 'AMBIGUOUS', reason, result };
     } catch (error: any) {
       // Failure before the boundary is retryable per job semantics; it never reaches Share.
+      if (error instanceof InstagramSecurityError && error.securityState === 'LOGIN_REQUIRED') {
+        const evidence = await this.evidence(job, 'security-login_required');
+        const slot = account.androidUserId ?? 0;
+        const outcome = await this.prisma.$transaction(async tx => {
+          // A login screen before switching is not evidence against every account on a shared slot.
+          const siblings = targetIdentified ? 0 : await tx.socialAccount.count({ where: {
+            id: { not: account.id }, platform: 'Instagram', executionEngine: 'android', homeDeviceId: job.deviceId,
+            OR: slot === 0 ? [{ androidUserId: 0 }, { androidUserId: null }] : [{ androidUserId: slot }],
+          } });
+          const reason = siblings ? 'Instagram meminta login di slot ini. Periksa akun aktif di HP.'
+            : `@${account.username} perlu login ulang di HP. Posting dilewati.`;
+          const verificationResult = siblings ? 'SLOT_LOGIN_REQUIRED' : 'SECURITY_LOGIN_REQUIRED';
+          const changed = await tx.androidJob.updateMany({ where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null },
+            data: { status: 'SKIPPED', reason, verificationResult, evidencePath: evidence, finishedAt: new Date() } });
+          if (changed.count && !siblings) await tx.socialAccount.updateMany({ where: { id: account.id,
+            username: account.username, executionEngine: 'android', homeDeviceId: job.deviceId, androidUserId: account.androidUserId },
+            data: { androidHealth: 'LOGIN_REQUIRED', androidHealthReason: reason, androidLastVerifiedAt: null, androidVerifiedUsername: null } });
+          return { reason, verificationResult, recorded: changed.count === 1 };
+        });
+        this.activity(account.workspaceId, account.id, jobId, 'security', 'skipped', outcome);
+        // Only the current lease may dismiss the exact switch notice, never a login form.
+        const recovery = failedSwitch;
+        if (outcome.recorded && recovery && this.adapter.recoverSwitchLogout) {
+          const lease = { id: job.deviceId, kind: 'PHYSICAL', status: 'BUSY', leaseJobId: jobId,
+            leaseOwner: { not: null }, leaseExpiresAt: { gt: new Date() } };
+          if (await this.prisma.androidDevice.count({ where: lease })) {
+            const clear = await this.adapter.recoverSwitchLogout(recovery.target, recovery.previous).catch(() => false);
+            const result = { logoutRecovery: clear ? 'RESTORED' : 'REVIEW_REQUIRED', androidUserId: slot };
+            await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'SKIPPED', publishBoundaryAt: null }, data: { result } });
+            this.activity(account.workspaceId, account.id, jobId, 'logout-recovery', clear ? 'restored' : 'blocked', result);
+            if (!clear) return { status: 'SKIPPED', reason: outcome.reason, result,
+              deviceAttention: `[IG_LOGOUT:${slot}] Instagram (${slot === 0 ? 'Utama' : slot === 999 ? 'Dual app' : `User ${slot}`}): tutup pemberitahuan logout @${account.username} dan buka profil aktif sebelum melanjutkan.` };
+          }
+        }
+        return { status: 'SKIPPED', reason: outcome.reason };
+      }
       if (error instanceof InstagramSecurityError) {
         await this.prisma.socialAccount.update({ where: { id: account.id },
           data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: clamp(error.message) } });
@@ -273,6 +354,23 @@ export class InstagramAndroidWorker {
         // A RockBase gap, not an account problem: leave account health alone, fail closed.
         await this.finish(jobId, 'NEEDS_ATTENTION', 'IG_UI_INSPECTION_REQUIRED', error.message, null, null);
         return { status: 'NEEDS_ATTENTION', reason: error.message };
+      }
+      if (composingReel && error instanceof InstagramScreenExpectationError) {
+        const audio = error instanceof InstagramReelReviewError && error.audio;
+        const slot = account.androidUserId ?? 0;
+        const evidence = await this.evidence(job, 'reel-review');
+        const reason = `@${account.username}: ${error.message}`;
+        const lease = { id: job.deviceId, kind: 'PHYSICAL', status: 'BUSY', leaseJobId: jobId,
+          leaseOwner: { not: null }, leaseExpiresAt: { gt: new Date() } };
+        const ownsDraft = audio && this.adapter.discardBlockedReel && await this.prisma.androidJob.count({
+          where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null, device: lease },
+        });
+        const restored = !!ownsDraft && await this.adapter.discardBlockedReel!(account.username.replace(/^@/, '')).catch(() => false);
+        const result = { mediaKind, androidUserId: slot, draftDiscarded: restored, captionReadable: false };
+        await this.finish(jobId, 'NEEDS_ATTENTION', audio ? 'REEL_AUDIO_REVIEW' : 'REEL_MANUAL_REVIEW', reason, result, evidence);
+        this.activity(account.workspaceId, account.id, jobId, 'prepare', 'reel-review', result);
+        return { status: 'NEEDS_ATTENTION', reason, result, deviceAttention: restored ? undefined :
+          `[IG_REEL:${slot}] Periksa Reel @${account.username} di ${slot === 0 ? 'Utama' : slot === 999 ? 'Dual app' : `User ${slot}`}. Kembali ke profil aktif tanpa membagikan.` };
       }
       if (error instanceof InstagramScreenExpectationError) {
         // The device is not where the flow expects it (or a post-condition failed). Nothing was
@@ -296,8 +394,11 @@ export class InstagramAndroidWorker {
     }
   }
 
-  private async assertNoSecurityPrompt(step: string) {
+  private async assertNoSecurityPrompt(jobId: string, step: string) {
+    const current = await this.prisma.androidJob.findUnique({ where: { id: jobId }, select: { verificationResult: true } });
+    if (current?.verificationResult === 'BATCH_PAUSED') throw new InstagramScreenExpectationError('Batch paused; check the draft on the phone');
     const state = await this.adapter.detectSecurityState();
+    if (state === 'UNKNOWN') throw new InstagramScreenExpectationError(`Unrecognized screen at ${step}; review the phone`);
     if (state !== 'OK') {
       throw new InstagramSecurityError(state,
         `Instagram shows ${state} at step "${step}"; finish it manually on the device — RockBase never bypasses login, checkpoints or 2FA`);
@@ -312,7 +413,7 @@ export class InstagramAndroidWorker {
   }
 
   private async finish(jobId: string, status: string, verificationResult: string, reason: string | undefined, result: Record<string, unknown> | null, evidence: string | null) {
-    await this.prisma.androidJob.update({ where: { id: jobId }, data: {
+    await this.prisma.androidJob.updateMany({ where: { id: jobId, status: { in: ['QUEUED', 'RUNNING', 'READY_TO_PUBLISH', 'PUBLISHING'] } }, data: {
       status, verificationResult, reason: reason ? clamp(reason) : null,
       result: result ? (result as any) : undefined, evidencePath: evidence || undefined, finishedAt: new Date(),
     } });

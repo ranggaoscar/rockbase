@@ -3,6 +3,7 @@ import { androidRuntime } from './AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from './AndroidDeviceLeaseService';
 import { INSTAGRAM_PACKAGE } from './AndroidIdentityService';
 import { parseUsers } from './PhysicalDeviceService';
+import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 import { AdbScanTransport, InstagramAccountScanner, SlotScanResult } from './instagram/InstagramAccountScanner';
 import { logActivity } from './ActivityLogService';
 import { logger } from './logger';
@@ -18,6 +19,7 @@ import { logger } from './logger';
 
 export interface ScanProgress {
   deviceId: string;
+  partial: boolean;
   state: 'running' | 'done' | 'failed';
   step: string | null;
   startedAt: string;
@@ -33,6 +35,7 @@ export interface InventoryAccount {
   missing: boolean;
   rockbase: null | { id: string; engine: string; health: string; homeDeviceId: string | null; homeDeviceName: string | null };
 }
+type SessionTarget = { id: string; username: string; userId: number };
 export interface InventorySlot { userId: number; label: string; accounts: InventoryAccount[] }
 
 let sharedScanService: AccountScanService | null = null;
@@ -61,39 +64,50 @@ export class AccountScanService {
     if (!serial) throw new Error('Phone is not connected');
     const lease = await this.leases.acquire(deviceId, `scan:${Date.now()}`);
     if (!lease) throw new Error('Phone is busy with another job or the operator');
-    const progress: ScanProgress = { deviceId, state: 'running', step: 'Mulai scan', startedAt: new Date().toISOString(), finishedAt: null, slots: [], error: null };
+    const progress: ScanProgress = { deviceId, partial: false, state: 'running', step: 'Mulai scan', startedAt: new Date().toISOString(), finishedAt: null, slots: [], error: null };
     this.progress.set(deviceId, progress);
     logActivity({ type: 'android', entityType: 'android_device', entityId: deviceId, action: 'account-scan', status: 'started',
       message: `Account scan started on ${device.name}`, metadata: { requestedBy } });
 
     void (async () => {
+      let session: AdbInstagramUiAdapter | undefined;
       try {
+        session = new AdbInstagramUiAdapter(serial);
+        await session.beginSession();
         const users = parseUsers(await androidRuntime.shell(serial, ['pm', 'list', 'users']));
         const slots: number[] = [];
         for (const user of users) {
-          if (await androidRuntime.packageInstalled(serial, INSTAGRAM_PACKAGE, user.userId).catch(() => false)) slots.push(user.userId);
+          try {
+            if (await androidRuntime.packageInstalled(serial, INSTAGRAM_PACKAGE, user.userId)) slots.push(user.userId);
+          } catch {
+            progress.slots.push({ userId: user.userId, ok: false, activeUsername: null, usernames: [], reason: 'Gagal memeriksa Instagram', steps: [] });
+          }
         }
-        if (!slots.length) throw new Error('Instagram is not installed on this phone');
+        if (!slots.length && !progress.slots.length) throw new Error('Instagram is not installed on this phone');
         const scanner = new InstagramAccountScanner(new AdbScanTransport(serial), 1500, (step) => { progress.step = step; });
         for (const userId of slots) {
           await lease.assertOwner();
           progress.step = `Scan ${slotLabel(userId)}`;
           const result = await scanner.scanSlot(userId).catch((error: any): SlotScanResult =>
             ({ userId, ok: false, activeUsername: null, usernames: [], reason: error?.message || String(error), steps: [] }));
+          await lease.assertOwner();
           progress.slots.push(result);
           if (result.ok) await this.persist(deviceId, result);
         }
-        await this.prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: new Date() } });
-        progress.state = progress.slots.some((s) => s.ok) ? 'done' : 'failed';
-        progress.error = progress.state === 'failed' ? progress.slots.map((s) => `${slotLabel(s.userId)}: ${s.reason}`).join('; ') : null;
+        const issues = progress.slots.filter(slot => !slot.ok || slot.reason);
+        if (issues.length) progress.error = issues.map(slot => `${slotLabel(slot.userId)}: ${slot.reason || 'Gagal dibaca'}`).join('; ');
+        else await this.prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: new Date() } });
       } catch (error: any) {
-        progress.state = 'failed';
         progress.error = error?.message || String(error);
       } finally {
+        await session?.endSession().catch(() => { progress.error = 'Periksa pengaturan animasi HP'; });
+        await this.prisma.androidDevice.updateMany({ where: { id: deviceId }, data: { idleSince: new Date() } }).catch(() => undefined);
+        await lease.release().catch(() => { progress.error = 'Kunci HP belum dilepas'; });
+        progress.partial = Boolean(progress.error) && progress.slots.some(slot => slot.ok);
+        if (progress.partial) progress.error = `Scan belum lengkap. ${progress.error}`;
         progress.step = null;
         progress.finishedAt = new Date().toISOString();
-        await lease.release().catch(() => undefined);
-        await this.prisma.androidDevice.updateMany({ where: { id: deviceId }, data: { idleSince: new Date() } }).catch(() => undefined);
+        progress.state = progress.error ? 'failed' : 'done';
         const total = progress.slots.reduce((n, s) => n + s.usernames.length, 0);
         logActivity({ type: 'android', entityType: 'android_device', entityId: deviceId, action: 'account-scan', status: progress.state === 'done' ? 'completed' : 'failed',
           message: progress.state === 'done' ? `Found ${total} Instagram accounts in ${progress.slots.length} app slots` : `Account scan failed: ${progress.error}`,
@@ -117,17 +131,26 @@ export class AccountScanService {
         });
       }
       await tx.androidAppAccount.updateMany({ where: { deviceId, androidUserId: result.userId, username: { notIn: seen }, missingSince: null },
-        data: { missingSince: now, active: false } });
+        data: result.reason ? { active: false } : { missingSince: now, active: false } });
     });
   }
 
-  async inventory(deviceId: string): Promise<{ slots: InventorySlot[]; lastScanAt: string | null; total: number; inRockBase: number }> {
+  async inventory(deviceId: string): Promise<{ slots: InventorySlot[]; loginRequired: SessionTarget[]; checkSession: SessionTarget[]; lastScanAt: string | null; total: number; inRockBase: number }> {
     const device = await this.prisma.androidDevice.findUnique({ where: { id: deviceId }, select: { lastAccountScanAt: true } });
     const rows = await this.prisma.androidAppAccount.findMany({ where: { deviceId }, orderBy: [{ androidUserId: 'asc' }, { active: 'desc' }, { firstSeenAt: 'asc' }] });
-    const names = [...new Set(rows.map((r) => r.username))];
-    const social = names.length ? await this.prisma.socialAccount.findMany({
-      where: { platform: 'Instagram' }, select: { id: true, username: true, executionEngine: true, sessionHealth: true, androidHealth: true, homeDeviceId: true, homeDevice: { select: { name: true } } },
-    }) : [];
+    const social = await this.prisma.socialAccount.findMany({
+      where: { platform: 'Instagram' }, select: { id: true, username: true, executionEngine: true, sessionHealth: true, androidHealth: true, androidUserId: true, homeDeviceId: true, homeDevice: { select: { name: true } } },
+    });
+    // A signed-out user can disappear entirely from the latest inventory.
+    const loginRequired: SessionTarget[] = [];
+    const checkSession: SessionTarget[] = [];
+    for (const account of social) {
+      if (account.executionEngine !== 'android' || account.homeDeviceId !== deviceId) continue;
+      const target = { id: account.id, username: account.username, userId: account.androidUserId ?? 0 };
+      if (account.androidHealth === 'LOGIN_REQUIRED') loginRequired.push(target);
+      else if (account.androidHealth === 'HEALTHY' && rows.some(row => row.missingSince &&
+        row.androidUserId === target.userId && row.username === target.username.toLowerCase())) checkSession.push(target);
+    }
     const byName = new Map(social.map((s) => [s.username.toLowerCase(), s]));
     const slots = new Map<number, InventorySlot>();
     for (const row of rows) {
@@ -138,7 +161,7 @@ export class AccountScanService {
       slots.set(row.androidUserId, slot);
     }
     const present = rows.filter((r) => !r.missingSince);
-    return { slots: [...slots.values()], lastScanAt: device?.lastAccountScanAt?.toISOString() ?? null,
+    return { slots: [...slots.values()], loginRequired, checkSession, lastScanAt: device?.lastAccountScanAt?.toISOString() ?? null,
       total: present.length, inRockBase: present.filter((r) => byName.has(r.username)).length };
   }
 }

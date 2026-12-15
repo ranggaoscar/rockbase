@@ -1,0 +1,6 @@
+<hierarchy>
+<node resource-id="com.instagram.android:id/new_post_title" class="android.widget.TextView" text="Postingan baru" content-desc="" clickable="false" enabled="true" bounds="[154,102][765,256]"/>
+<node resource-id="com.instagram.android:id/next_button_textview" class="android.widget.Button" text="Selanjutnya" content-desc="Selanjutnya" clickable="true" enabled="true" bounds="[765,102][1080,256]"/>
+<node resource-id="com.instagram.android:id/video_preview_view" class="android.view.View" text="" content-desc="Gambar Mini Cupikan Video" clickable="true" enabled="true" bounds="[0,256][1080,1336]"/>
+<node resource-id="com.instagram.android:id/gallery_grid_item_thumbnail" class="android.widget.Button" text="" content-desc="Dipilih Gambar Mini Video dibuat pada 15 Desember 2026 14:10" clickable="true" enabled="true" bounds="[273,1483][538,1748]"/>
+</hierarchy>
