@@ -138,6 +138,10 @@ model AndroidJob {
   reason       String?
   result       Json?
   idempotencyKey String?      @unique
+  /// Paced phone posts: earliest start, pace profile (cepat|normal|santai) and agent batch.
+  notBefore    DateTime?
+  pace         String?
+  batchId      String?
   mediaPath    String?
   mediaSha256  String?
   caption      String?
@@ -155,6 +159,7 @@ model AndroidJob {
 
   @@index([status, createdAt])
   @@index([deviceId, status, createdAt])
+  @@index([batchId])
 }
 
 model AccountGroup {

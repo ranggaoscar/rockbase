@@ -308,17 +308,46 @@ curl -s -X POST http://127.0.0.1:3010/internal/hermes/posts \
 
 ## Phones (physical Android, Windows Local Mode)
 
-Same bearer token. Phones are plugged into the RockBase PC over USB and registered on the HP page.
+Same bearer token. Phones are plugged into the RockBase PC over USB and registered once (by the agent
+or on the Phones & Accounts page).
 All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | `/internal/hermes/phones/usb` | Phones plugged in right now, registered or not, with app slots (`users[].instagramInstalled`) and a `next` hint (allow USB debugging / register / scan). |
+| POST | `/internal/hermes/phones/register` | `{ serial, name? }` → 201. First registration of a plugged-in phone; a phone that already carries a RockBase identity (registered on another PC) is adopted, not overwritten. `409` when already registered here. |
 | GET | `/internal/hermes/phones` | Phones, status, `busy`, accounts seen by the last scan, accounts mapped to each phone (`slot`: Utama / Dual app) and `publishApproved`. |
 | GET | `/internal/hermes/phones/:id/accounts` | Scan inventory per app slot: `rockbase` match (engine/health) or new, `missing` when no longer seen. Includes live `scan` progress. |
 | POST | `/internal/hermes/phones/:id/scan` | Start a read-only account scan (202). Poll `/accounts` until `scan.state` is `done` or `failed`. Never switches the active account. |
 | POST | `/internal/hermes/phones/:id/map` | `{ "usernames": [...] }` or `{ "all": true }`. Existing accounts move to the phone (browser cookies kept), unknown ones are created. Each outcome is `mapped`, `created`, `already` or `skipped` with a reason. |
-| POST | `/internal/hermes/phone-posts` | `{ accountId, caption, media: "/uploads/<file>.png|jpg", idempotencyKey }` → 202 with the Android job. Same key + same payload returns the same job. |
-| GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, ...). |
+| POST | `/internal/hermes/phone-posts/batch` | **Preferred.** `{ batchKey, pace?, startAt?, shuffle?, posts: [{ accountId, caption, media }] }` → 202 with the plan (planned start per account, WIB). Validated whole: one bad item refuses the batch and nothing is queued. Same `batchKey` returns the existing batch. `warnings` flags identical captions/images across accounts. |
+| GET | `/internal/hermes/phone-batches/:batchKey` | Plan + live status per account (`counts`, `plan[].status`, `reason`, `plannedStartWib`, `publishedAt`). |
+| POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg", idempotencyKey, pace? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
+| GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `SKIPPED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, `PREPARATION_EXPIRED`, ...) with `notBefore`, `pace`, `batchId`. |
+
+Pacing (`pace`, default `PHONE_POST_PACE` or `cepat`). A phone does one account at a time:
+
+| pace | pause between accounts | about one post every | 10 accounts |
+| --- | --- | --- | --- |
+| `cepat` | 1–3 min | 5–8 min | ~1 h |
+| `normal` | 3–8 min | 8–13 min | ~1.5 h |
+| `santai` | 10–20 min | 15–25 min | ~3 h |
+
+Always on, whatever the pace: 08:00–22:00 WIB (later posts roll to the next morning), at most
+`POSTING_MAX_PER_ACCOUNT_PER_DAY` (3) per account per WIB day (the 4th is `SKIPPED`), and never two
+publications from one phone less than 4 minutes apart. Each session: open the account's app slot →
+switch to the account → read-only scroll of the home feed (cepat 1–2 min; no likes, follows or taps on
+content) → build the post → Share once → confirm (post counter +1, caption compared on the newest
+post) → stay on the feed 20–45 s.
+
+Content rules the phone enforces:
+
+- `media`: one PNG/JPEG already in RockBase uploads (`/uploads/<file>`). Image posts only — no
+  video/Reels through phones yet.
+- `caption`: printable ASCII and line breaks, up to 2200 characters. **No emoji or accented letters**
+  (the phone types through ADB key events); such a caption is refused with 400 before anything queues.
+- Give every account its own caption and image variant; identical content across accounts on one day
+  is the strongest signal that accounts belong together.
 
 Behaviour an agent can rely on:
 
@@ -326,7 +355,12 @@ Behaviour an agent can rely on:
   operator control. The worker opens the account's app slot, switches to the account through
   Instagram's account switcher, and continues only when the profile title matches exactly.
 - With `ANDROID_PUBLISH_APPROVED` unset the job stops at `READY_FOR_REAL_POST` (post built, Share not
-  pressed). With it set, Share is pressed at most once per job; a lost confirmation ends `AMBIGUOUS`
-  and is never retried automatically.
+  pressed) and holds that phone up to `ANDROID_PREPARED_HOLD_MINUTES` (30) — so batches are meant for
+  publish-approved RockBase. With it set, Share is pressed at most once per job; a confirmation that
+  cannot be read ends `AMBIGUOUS` and is never retried automatically.
+- Supported Instagram UI: Indonesian (Instagram 458) and English (447), light mode, screen on and
+  unlocked while plugged in. Anything unexpected ends `NEEDS_ATTENTION` with a screenshot; nothing is
+  tapped blind. After an Instagram update, rehearse once without posting:
+  `npx ts-node --transpile-only src/scripts/android-phone-post-probe.ts <serial> uploads/<img> --expect <username>`.
 - Chromium accounts keep using `POST /internal/hermes/posts`; phone accounts are skipped there with
   the reason `Android account: publish through the Android device queue`.

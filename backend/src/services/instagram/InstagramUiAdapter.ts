@@ -36,7 +36,17 @@ export interface InstagramPreparedState {
   /** Exact selector used to detect the final Share control (detected only, never pressed). */
   shareSelector: string | null;
   captionText: string | null;
+  /** false when this Instagram build hides the caption from accessibility (checked after publish). */
+  captionReadable?: boolean;
   selectedImageCount: number;
+}
+
+/** What the adapter needs to confirm a publication after Share. */
+export interface InstagramPublishExpectation {
+  /** Own-profile post counter read right before the post was built. */
+  postCountBefore?: number | null;
+  caption?: string;
+  username?: string;
 }
 
 export interface InstagramUiAdapter {
@@ -59,7 +69,14 @@ export interface InstagramUiAdapter {
   /** Press Share. Callers enforce at-most-once via the persisted publish boundary. */
   pressShare(): Promise<void>;
   /** Verify whether the post made at the publish boundary actually exists on the account. */
-  verifyPublished(publishBoundaryAt: Date): Promise<InstagramPublishVerification>;
+  verifyPublished(publishBoundaryAt: Date, expected?: InstagramPublishExpectation): Promise<InstagramPublishVerification>;
+  /** Optional: prepare / restore the device for one automated job (e.g. animation scales). */
+  beginSession?(): Promise<void>;
+  endSession?(): Promise<void>;
+  /** Optional: read the own profile's post counter (read-only navigation). */
+  readPostCount?(): Promise<number | null>;
+  /** Optional: read-only feed session (swipes and pauses only — never likes, follows or taps content). */
+  browseFeed?(options: { durationMs: number; random?: () => number }): Promise<{ swipes: number; ms: number }>;
   /** Save a screenshot artifact of the current device screen and return its absolute path. */
   captureEvidence(tag: string): Promise<string>;
 }
