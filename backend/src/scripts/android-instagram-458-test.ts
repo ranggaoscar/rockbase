@@ -117,6 +117,16 @@ async function main() {
   assert.ok(near(promo.taps[0], { x: 540, y: 2099 }), `Lain kali, never Lanjutkan ${JSON.stringify(promo.taps[0])}`);
   console.log('PASS promo: account-setup sheet declined with Lain kali, then the screen is read again');
 
+  // Dual-app inline caption variant: focused caption shows "Oke" in the action bar instead of "Selesai".
+  // It counts as editing (Share refused) and its "Oke" — never the footer Share — is what closes it.
+  process.env.ANDROID_PUBLISH_APPROVED = 'true';
+  try {
+    const inline = new Fake458Transport(['caption-inline-editing-u999.xml'], frame([SHARE_PILL]));
+    await assert.rejects(new AdbInstagramUiAdapter('423e3dda', inline).pressShare(), /not on the final/);
+    assert.equal(inline.taps.length, 0, 'no Share while the inline caption is still being edited');
+  } finally { delete process.env.ANDROID_PUBLISH_APPROVED; }
+  console.log('PASS inline caption variant: "Oke" in the action bar means editing; Share waits until it is closed');
+
   // ── full preparation walk on 458 ──
   const flow = ['own-profile-u0.xml', 'create-03-sheet.xml', 'create-05-gallery-staged.xml', 'create-06c-editor.xml',
     'create-07-caption.xml', 'create-08c-caption.xml', 'create-09-caption-editor.xml', 'create-08c-caption.xml'];

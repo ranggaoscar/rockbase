@@ -572,9 +572,13 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await delay(1200);
     nodes = await this.dump();
     const done = this.find(nodes, { resourceId: INSTAGRAM_ID.captionDone });
+    const inlineOk = this.inlineCaptionOk(nodes);
     if (done.length === 1) {
       // 458: "Selesai" closes the caption editor (it is not Share).
       await this.tapNode(this.clickableWithin(nodes, done[0]) ?? done[0], 'close the caption editor');
+    } else if (inlineOk) {
+      // 458 inline variant: "Oke" in the action bar ends caption editing (Share is the footer button).
+      await this.tapNode(inlineOk, 'close the inline caption editor (Oke)');
     } else {
       // 447: focused caption field opens an in-place editor; BACK commits the text and returns.
       await this.transport.pressBack();
@@ -815,7 +819,18 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   private isCaptionEditing(nodes: UiNode[]): boolean {
-    return this.find(nodes, { resourceId: INSTAGRAM_ID.captionDone }).length === 1;
+    return this.find(nodes, { resourceId: INSTAGRAM_ID.captionDone }).length === 1 || this.inlineCaptionOk(nodes) !== null;
+  }
+
+  /**
+   * 458 inline-caption variant (seen in the Dual app slot): no "Selesai" button; while the caption
+   * has focus the action bar shows "Oke" (next_button_textview) and Share stays in the footer.
+   * Returns that "Oke" only on the caption screen, so the picker's "Selanjutnya" never matches.
+   */
+  private inlineCaptionOk(nodes: UiNode[]): UiNode | null {
+    if (!this.isCaptionScreen(nodes)) return null;
+    const ok = nodes.filter((n) => n.resourceId === 'com.instagram.android:id/next_button_textview' && /^(Oke|OK)$/i.test(n.text.trim()));
+    return ok.length === 1 ? ok[0] : null;
   }
 
   private screenSize(nodes: UiNode[]): { width: number; height: number } {
