@@ -829,6 +829,9 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   private inlineCaptionOk(nodes: UiNode[]): UiNode | null {
     if (!this.isCaptionScreen(nodes)) return null;
+    // 447 keeps an "OK" in the action bar on the finished screen too, but exposes its caption field;
+    // only the 458 inline variant hides the field, and only there does "Oke" mean "still editing".
+    if (this.find(nodes, { resourceId: INSTAGRAM_ID.captionField }).length) return null;
     const ok = nodes.filter((n) => n.resourceId === 'com.instagram.android:id/next_button_textview' && /^(Oke|OK)$/i.test(n.text.trim()));
     return ok.length === 1 ? ok[0] : null;
   }
