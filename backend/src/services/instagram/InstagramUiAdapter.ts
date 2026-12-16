@@ -70,11 +70,15 @@ export interface InstagramUiAdapter {
   openCreatePost(expectedUsername?: string): Promise<void>;
   /** Only the current, unshared Reel behind the recognized audio sheet can be discarded. */
   discardBlockedReel?(username: string): Promise<boolean>;
+  /** Cancel About Reels and request Save Draft; true only on a verified return to this profile. */
+  saveAboutReel?(username: string): Promise<boolean>;
+  /** Discard the Reel this session staged and never shared, back to the account's profile. */
+  abandonUnsharedReel?(username: string): Promise<boolean>;
   /** Select exactly one staged photo or video. */
   selectStagedImage(remotePath: string): Promise<InstagramImageSelection>;
   enterCaption(caption: string): Promise<void>;
   /** Navigate until the final Share button is reachable — without pressing it. */
-  reachPublishBoundary(mode?: ReelPublish): Promise<void | 'audio' | 'direct'>;
+  reachPublishBoundary(mode?: ReelPublish): Promise<void | 'audio' | 'direct' | 'about'>;
   /** Separate from the photo button: revalidate the same approved Reel surface once. */
   pressReelShare?(mode: ReelPublish): Promise<void>;
   /** Confirm the prepared screen: right screen, caption in place, one image, Share control visible. */
@@ -127,6 +131,10 @@ export class InstagramScreenExpectationError extends Error {
     super(message);
     this.name = 'InstagramScreenExpectationError';
   }
+}
+
+export class InstagramAboutReelError extends InstagramScreenExpectationError {
+  constructor() { super('Tentang Reels: tidak ada pilihan menolak Meta AI. Belum dibagikan; periksa draf dan izin audio.'); }
 }
 
 export class InstagramReelReviewError extends InstagramScreenExpectationError {

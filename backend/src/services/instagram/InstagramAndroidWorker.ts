@@ -1,5 +1,5 @@
 import { reelDecision, reelPublishMode, savedReelPublish } from './ReelPublish';
-import { firstReconcile, nextReconcileDue, reconcileState } from './PublishReconcile';
+import { firstManualReconcile, firstReconcile, heldForManualPost, nextReconcileDue, reconcilePending, reconcileState, reconcileStatus } from './PublishReconcile';
 import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import { PrismaClient } from '@prisma/client';
@@ -7,7 +7,7 @@ import { logActivity } from '../ActivityLogService';
 import { androidMedia, phoneMediaKind } from '../AndroidMediaService';
 import { paceProfile, randomIn, wibDayStart } from '../PhonePostPacing';
 import {
-  InstagramIdentityMismatchError, InstagramPublishNotApprovedError, InstagramReelReviewError, InstagramScreenExpectationError,
+  InstagramIdentityMismatchError, InstagramPublishNotApprovedError, InstagramAboutReelError, InstagramReelReviewError, InstagramScreenExpectationError,
   InstagramSecurityError, InstagramUiAdapter, InstagramUiNotInspectedError,
 } from './InstagramUiAdapter';
 
@@ -134,6 +134,7 @@ export class InstagramAndroidWorker {
     let targetIdentified = false;
     let composingReel = false;
     let crossedBoundary = false;
+    let baseline: number | null = null;
     let failedSwitch: { target: string; previous: string } | undefined;
     try {
       await this.adapter.beginSession?.();
@@ -200,6 +201,7 @@ export class InstagramAndroidWorker {
         if (error instanceof InstagramScreenExpectationError || error instanceof InstagramSecurityError) throw error;
         return null;
       }) : null;
+      baseline = postCountBefore;
 
       // 4. Build the post, checking for security surfaces after every navigation step.
       composingReel = mediaKind === 'REEL';
@@ -214,8 +216,9 @@ export class InstagramAndroidWorker {
       await this.assertNoSecurityPrompt(jobId, 'caption');
       const approvedReel = !preparationOnly && mode && mode === reelPublishMode() ? mode : undefined;
       const surface = await this.adapter.reachPublishBoundary(approvedReel);
-      if (composingReel && (!approvedReel || !this.adapter.pressReelShare || postCountBefore === null
-          || (surface !== 'direct' && (surface !== 'audio' || approvedReel === 'direct_only')))) {
+      const surfaceApproved = surface === 'direct' || (surface === 'audio' && approvedReel !== 'direct_only')
+        || (surface === 'about' && approvedReel === 'allow_meta_ai');
+      if (composingReel && (!approvedReel || !this.adapter.pressReelShare || postCountBefore === null || !surfaceApproved)) {
         throw new InstagramReelReviewError(surface === 'audio');
       }
       await this.assertNoSecurityPrompt(jobId, 'share-screen');
@@ -267,6 +270,13 @@ export class InstagramAndroidWorker {
         return { status: 'READY_FOR_REAL_POST', result };
       }
 
+      // A Reel of this account left today for a person (draft kept) may already be live: never post next to it.
+      const manualToday = (await this.prisma.androidJob.findMany({ where: { accountId: account.id, id: { not: jobId },
+        startedAt: { gte: wibDayStart(new Date()) } }, select: { status: true, verificationResult: true, result: true } })).some(heldForManualPost);
+      if (manualToday) {
+        if (composingReel) throw new InstagramReelReviewError(false);
+        return this.failBeforeShare(job, 'Daily limit: a Reel of this account is waiting for manual completion today');
+      }
       await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null }, data: { status: 'READY_TO_PUBLISH' } });
       this.activity(account.workspaceId, account.id, jobId, 'publish-boundary', 'ready', {});
 
@@ -280,7 +290,8 @@ export class InstagramAndroidWorker {
             leaseOwner: { not: null }, leaseExpiresAt: { gt: crossedAt } } } : {}),
         account: { ...(mode ? { username: account.username, androidVerifiedUsername: detected, androidUserId: account.androidUserId,
           homeDeviceId: job.deviceId, executionEngine: 'android', androidHealth: 'HEALTHY' } : {}),
-          androidJobs: { none: { publishBoundaryAt: { gte: wibDayStart(crossedAt) } } } },
+          androidJobs: { none: { OR: [{ publishBoundaryAt: { gte: wibDayStart(crossedAt) } },
+            { verificationResult: 'MANUAL_CONFIRMED', startedAt: { gte: wibDayStart(crossedAt) } }] } } },
       },
         data: { status: 'PUBLISHING', publishBoundaryAt: crossedAt } });
       if (!crossed.count) {
@@ -404,11 +415,21 @@ export class InstagramAndroidWorker {
         const reason = `@${account.username}: ${error.message}`;
         const lease = { id: job.deviceId, kind: 'PHYSICAL', status: 'BUSY', leaseJobId: jobId,
           leaseOwner: { not: null }, leaseExpiresAt: { gt: new Date() } };
-        const ownsDraft = audio && this.adapter.discardBlockedReel && await this.prisma.androidJob.count({
+        const about = error instanceof InstagramAboutReelError;
+        // About Reels keeps the draft (only a person may accept it); any other stop before Share
+        // discards the unshared Reel so the phone is clean for the next account.
+        const recover = about ? this.adapter.saveAboutReel
+          : this.adapter.abandonUnsharedReel ?? (audio ? this.adapter.discardBlockedReel : undefined);
+        const ownsDraft = recover && await this.prisma.androidJob.count({
           where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null, device: lease },
         });
-        const restored = !!ownsDraft && await this.adapter.discardBlockedReel!(account.username.replace(/^@/, '')).catch(() => false);
-        const result = { ...reelData, mediaKind, androidUserId: slot, draftDiscarded: restored, captionReadable: false };
+        const restored = !!ownsDraft && await recover!.call(this.adapter, account.username.replace(/^@/, '')).catch(() => false);
+        const discarded = !about && restored;
+        // A kept draft or composer can be finished by a person: hold the account for the day and
+        // check the profile later (read-only) so the job reflects it.
+        const manual = !discarded && baseline !== null && job.caption ? { reconcile: firstManualReconcile() } : {};
+        const result = { ...reelData, mediaKind, androidUserId: slot, draftDiscarded: discarded, captionReadable: false,
+          postCountBefore: baseline, ...(about ? { aboutReels: true, draftSaved: restored, profileRestored: restored } : {}), ...manual };
         await this.finish(jobId, 'NEEDS_ATTENTION', audio ? 'REEL_AUDIO_REVIEW' : 'REEL_MANUAL_REVIEW', reason, result, evidence);
         this.activity(account.workspaceId, account.id, jobId, 'prepare', 'reel-review', result);
         return { status: 'NEEDS_ATTENTION', reason, result, deviceAttention: restored ? undefined :
@@ -446,14 +467,18 @@ export class InstagramAndroidWorker {
     if (!job) throw new Error('Android job not found');
     const result = (job.result ?? {}) as Record<string, unknown>;
     const state = reconcileState(result);
-    if (job.status !== 'AMBIGUOUS' || !job.publishBoundaryAt || !state || state.done || state.attempts >= state.limit) {
+    if (!state || !reconcilePending(job.status, job.publishBoundaryAt, result)) {
       return { status: job.status === 'COMPLETED' ? 'COMPLETED' : 'SKIPPED', reason: 'No publication re-check pending' };
     }
     if (Date.parse(state.dueAt) > Date.now()) return { status: 'SKIPPED', reason: 'Publication re-check not due yet' };
+    const manual = Boolean(state.manual);
+    const status = reconcileStatus(state);
+    // AMBIGUOUS: the post must be newer than RockBase's Share. Manual: newer than the job's own start.
+    const since = manual ? job.startedAt ?? job.createdAt : job.publishBoundaryAt!;
     const now = new Date();
     const attempt = state.attempts + 1;
-    const claimed = { ...state, attempts: attempt, lastAt: now.toISOString(), dueAt: nextReconcileDue(attempt, now) };
-    const claim = await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS', result: { equals: job.result as any } },
+    const claimed = { ...state, attempts: attempt, lastAt: now.toISOString(), dueAt: nextReconcileDue(attempt, now, manual) };
+    const claim = await this.prisma.androidJob.updateMany({ where: { id: jobId, status, result: { equals: job.result as any } },
       data: { result: { ...result, reconcile: claimed } as any } });
     if (!claim.count) return { status: 'SKIPPED', reason: 'Publication re-check already claimed' };
     const account = job.account;
@@ -471,7 +496,7 @@ export class InstagramAndroidWorker {
       }
       if (!detected || normalized(detected) !== normalized(expected)) throw new Error(`active account is @${detected ?? '?'}, expected @${expected}`);
       await this.assertNoSecurityPrompt(jobId, 'reconcile-profile');
-      verification = await this.adapter.verifyPublished(job.publishBoundaryAt, { postCountBefore: before, caption: job.caption,
+      verification = await this.adapter.verifyPublished(since, { postCountBefore: before, caption: job.caption,
         username: detected, mediaKind: phoneMediaKind(job.mediaPath), windowMs: 30_000 });
     } catch (error: any) {
       verification = { published: null, detail: `re-check failed: ${error?.message || String(error)}` };
@@ -481,20 +506,26 @@ export class InstagramAndroidWorker {
     const detail = verification.detail || 'not confirmed';
     if (verification.published === true) {
       const confirmed = { ...claimed, done: true, confirmedAt: new Date().toISOString(), detail };
-      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS' },
-        data: { status: 'COMPLETED', verificationResult: 'RECONCILED', reason: null, result: { ...result, reconcile: confirmed } as any } });
-      this.activity(account.workspaceId, account.id, jobId, 'reconcile', 'confirmed', { attempt, detail });
-      return { status: 'COMPLETED', reason: `Publication confirmed on re-check ${attempt}`, result: { ...result, reconcile: confirmed } };
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status },
+        data: { status: 'COMPLETED', verificationResult: manual ? 'MANUAL_CONFIRMED' : 'RECONCILED', reason: null,
+          result: { ...result, reconcile: confirmed } as any } });
+      this.activity(account.workspaceId, account.id, jobId, 'reconcile', 'confirmed', { attempt, detail, manual });
+      return { status: 'COMPLETED', reason: manual ? `Manual publication confirmed on check ${attempt}` : `Publication confirmed on re-check ${attempt}`,
+        result: { ...result, reconcile: confirmed } };
     }
     const exhausted = attempt >= state.limit;
     const missed = { ...claimed, detail };
-    const reason = exhausted
-      ? `Belum terkonfirmasi setelah ${attempt}x cek ulang (${detail}). Periksa Instagram manual; jangan kirim ulang.`
-      : `Cek ulang ${attempt}/${state.limit} belum terkonfirmasi (${detail}); dicek lagi otomatis.`;
-    await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS' },
+    const reason = manual
+      ? exhausted
+        ? `Reel belum terlihat di profil setelah ${attempt}x cek (${detail}). Selesaikan draf di HP atau minta cek ulang.`
+        : `Menunggu Reel diselesaikan manual; cek ${attempt}/${state.limit} belum terlihat (${detail}).`
+      : exhausted
+        ? `Belum terkonfirmasi setelah ${attempt}x cek ulang (${detail}). Periksa Instagram manual; jangan kirim ulang.`
+        : `Cek ulang ${attempt}/${state.limit} belum terkonfirmasi (${detail}); dicek lagi otomatis.`;
+    await this.prisma.androidJob.updateMany({ where: { id: jobId, status },
       data: { reason: clamp(reason), result: { ...result, reconcile: missed } as any } });
-    this.activity(account.workspaceId, account.id, jobId, 'reconcile', exhausted ? 'exhausted' : 'pending', { attempt, detail });
-    return { status: 'AMBIGUOUS', reason, result: { ...result, reconcile: missed } };
+    this.activity(account.workspaceId, account.id, jobId, 'reconcile', exhausted ? 'exhausted' : 'pending', { attempt, detail, manual });
+    return { status, reason, result: { ...result, reconcile: missed } };
   }
 
   private async assertNoSecurityPrompt(jobId: string, step: string) {

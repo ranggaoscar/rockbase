@@ -42,7 +42,8 @@ export async function campaignMonitor(db: PrismaClient, key?: string) {
       phoneStatus: j.device.enabled ? j.device.status : 'DISABLED',
       slot: j.account.homeDeviceId === j.deviceId ? slotLabel(j.account.androidUserId ?? 0) : 'Pemetaan berubah',
       loginRequired: j.account.androidHealth === 'LOGIN_REQUIRED', status: j.status, verificationResult: j.verificationResult,
-      mediaKind: phoneMediaKind(j.mediaPath), reelPublish: savedReelPublish(j.result), reconcile: reconcileView(j.status, j.result), notBefore: j.notBefore, crossed: Boolean(j.publishBoundaryAt),
+      mediaKind: phoneMediaKind(j.mediaPath), reelPublish: savedReelPublish(j.result), reconcile: reconcileView(j.status, j.result),
+      draft: (j.result as any)?.draftDiscarded === true ? 'discarded' : (j.result as any)?.draftSaved === true ? 'saved' : null, notBefore: j.notBefore, crossed: Boolean(j.publishBoundaryAt),
       // Do not send raw exception text (may contain host paths) to the monitor.
       waiting: j.status === 'QUEUED' && Boolean(j.reason),
     })) } };

@@ -25,6 +25,7 @@
     "test:android-phone-recovery": "ts-node --transpile-only src/scripts/android-phone-recovery-test.ts",
     "test:android-phone-pacing": "ts-node --transpile-only src/scripts/android-phone-pacing-test.ts",
     "test:android-reconcile": "ts-node --transpile-only src/scripts/android-publish-reconcile-test.ts",
+    "test:android-reel-live": "ts-node --transpile-only src/scripts/android-reel-live-test.ts && ts-node --transpile-only src/scripts/reel-direct-details-test.ts && ts-node --transpile-only src/scripts/reel-about-test.ts && ts-node --transpile-only src/scripts/reel-gallery-index-test.ts && ts-node --transpile-only src/scripts/rating-guard-test.ts",
     "android:mirror-probe": "ts-node --transpile-only src/scripts/android-mirror-probe.ts",
     "migrate-safe": "ts-node src/scripts/backup-now.ts && npx prisma migrate dev",
     "test": "echo \"Error: no test specified\" && exit 1",

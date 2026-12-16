@@ -326,7 +326,7 @@ All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
 | POST | `/internal/hermes/phone-batches/:batchKey/resume` | Only approved `PAUSED` rows without a boundary return to `QUEUED`. Existing deliveries or the periodic sweep pick them up. Check the returned counts. |
 | POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg|mp4", idempotencyKey, pace?, reelPublish? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
 | GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `SKIPPED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, `PREPARATION_EXPIRED`, ...) with `notBefore`, `pace`, `batchId`. |
-| POST | `/internal/hermes/phone-posts/:id/reconcile` | Only for an `AMBIGUOUS` post whose Share boundary was crossed: queue one more **read-only** check of the profile (counter, newest post, caption). Never presses Share. 202 with `job.reconcile`; 409 for any other status. Use it for older ambiguous jobs or after the automatic checks ran out. |
+| POST | `/internal/hermes/phone-posts/:id/reconcile` | Queue one more **read-only** profile check (counter, newest post, caption); never presses Share. Accepted for an `AMBIGUOUS` post whose Share boundary was crossed (confirmed → `COMPLETED` / `RECONCILED`) and for a Reel stopped before Share with `REEL_MANUAL_REVIEW` / `REEL_AUDIO_REVIEW` that a person finished by hand (confirmed → `COMPLETED` / `MANUAL_CONFIRMED`; needs `result.postCountBefore`). 202 with `job.reconcile` (`state`, `manual`, `attempts`, `nextAt`); 409 otherwise. |
 
 Pacing (`pace`, default `PHONE_POST_PACE` or `cepat`). A phone does one account at a time:
 
@@ -367,6 +367,11 @@ Content rules the phone enforces:
   under the phone lease). A confirmed post becomes `COMPLETED` with `verificationResult: RECONCILED`;
   `job.reconcile` / `plan[].reconcile` report `pending`, `confirmed` or `exhausted`. After `exhausted`, or
   when Share was interrupted (no re-check, phone held for a person), check Instagram manually.
+  A Reel stopped **before** Share either leaves the phone clean (`result.draftDiscarded: true`; the
+  queue continues, the job may be requeued) or keeps its draft on the phone (About Reels, unrecognised
+  screen). A kept draft holds the account for the WIB day (no second post next to it) and is checked
+  read-only at about +20 min, +2 h and +6 h; a match becomes `COMPLETED` / `MANUAL_CONFIRMED`.
+  Under `allow_meta_ai`, the first-Reel "Tentang Reels" sheet counts as the approved Share surface.
   See [phone Reel setup and validation](PHONE_REEL_PUBLISH.md).
 - `caption`: printable ASCII and line breaks, up to 2200 characters. **No emoji or accented letters**
   (the phone types through ADB key events); such a caption is refused with 400 before anything queues.

@@ -19,7 +19,8 @@ import { PrismaClient } from '@prisma/client';
 import { AndroidScheduler, InstagramRunnerFactory } from '../services/AndroidScheduler';
 import { InstagramAndroidWorker, InstagramJobOutcome } from '../services/instagram/InstagramAndroidWorker';
 import {
-  InstagramPublishVerification, InstagramReelReviewError, InstagramSecurityError, InstagramSecurityState, InstagramUiAdapter,
+  InstagramAboutReelError, InstagramPublishVerification, InstagramReelReviewError, InstagramScreenExpectationError, InstagramSecurityError,
+  InstagramSecurityState, InstagramUiAdapter,
 } from '../services/instagram/InstagramUiAdapter';
 
 type Step = 'ensure' | 'open' | 'select' | 'caption' | 'boundary' | 'prepare' | 'share' | 'verify';
@@ -199,6 +200,66 @@ async function main() {
       assert.equal(reelTaps, Number(attempted), scenario); assert.equal(fake.sharePresses, 0);
     }
     delete process.env.ANDROID_REEL_PUBLISH_MODE;
+    // Stops before Share: discard (clean phone, queue continues), About Reels draft kept (manual
+    // completion is checked later), or nothing recognised (phone held, manual check scheduled).
+    const stopped: Record<string, { id: string; name: string }> = {};
+    for (const kind of ['discard', 'about', 'stuck'] as const) {
+      const name = 'reel.stop' + kind;
+      const acct = await makeAccount(name);
+      const item = await makeDraft(acct.id, `reel-stop-${kind}`, { mediaPath: reelPath });
+      stopped[kind] = { id: item.id, name };
+      await prisma.androidDevice.update({ where: { id: deviceId }, data: { kind: 'PHYSICAL', status: 'BUSY', leaseJobId: item.id,
+        leaseOwner: 'test-worker', leaseExpiresAt: new Date(Date.now() + 60000) } });
+      const calls: string[] = [];
+      const fake = Object.assign(new FakeAdapter(), { username: name, readPostCount: async () => 5,
+        reachPublishBoundary: async () => {
+          if (kind === 'about') throw new InstagramAboutReelError();
+          throw new InstagramScreenExpectationError('Reel caption layout not recognized');
+        },
+        abandonUnsharedReel: async (u: string) => { calls.push(`abandon:${u}`); return kind === 'discard'; },
+        saveAboutReel: async (u: string) => { calls.push(`save:${u}`); return true; } });
+      const stager = fakeMedia();
+      stager.stage = async () => ({ remote: `/sdcard/Pictures/RockBase/${item.id}.mp4`, bytes: PNG.length, sha256: mediaSha });
+      const outcome = await workerFor(fake, stager).run(item.id);
+      const saved = await jobRow(item.id);
+      const result = saved.result as any;
+      assert.equal(outcome.status, 'NEEDS_ATTENTION', kind);
+      assert.deepEqual(calls, [kind === 'about' ? `save:${name}` : `abandon:${name}`], kind);
+      assert.equal(saved.verificationResult, 'REEL_MANUAL_REVIEW', kind);
+      assert.equal(result.postCountBefore, 5, kind);
+      assert.equal(result.draftDiscarded, kind === 'discard', kind);
+      assert.equal(Boolean(outcome.deviceAttention), kind === 'stuck', `${kind}: only an unrecognised composer holds the phone`);
+      assert.equal(Boolean(result.reconcile?.manual), kind !== 'discard', kind);
+      assert.equal(fake.sharePresses, 0); assert.equal(saved.publishBoundaryAt, null);
+    }
+    await prisma.androidDevice.update({ where: { id: deviceId }, data: { status: 'READY', leaseJobId: null, leaseOwner: null, leaseExpiresAt: null } });
+    // The held account gets no other post today (worker backstop; the scheduler skips earlier).
+    const second = await makeDraft((await jobRow(stopped.about.id)).accountId, 'reel-stop-second');
+    const blockedShare = Object.assign(new FakeAdapter(), { username: stopped.about.name });
+    assert.equal((await workerFor(blockedShare).run(second.id)).status, 'FAILED');
+    assert.match((await jobRow(second.id)).reason!, /manual completion/); assert.equal(blockedShare.sharePresses, 0);
+    // Manual completion check: read-only, from the job's own start, never a Share.
+    for (const [kind, published] of [['about', true], ['stuck', null]] as const) {
+      const id = stopped[kind].id;
+      const row = await jobRow(id);
+      await prisma.androidJob.update({ where: { id }, data: { result: { ...(row.result as any), reconcile: { ...(row.result as any).reconcile, dueAt: new Date(Date.now() - 1000).toISOString() } } } });
+      let seen: { at: Date; expected: any } | undefined;
+      const checker = Object.assign(new FakeAdapter(), { username: stopped[kind].name,
+        verifyPublished: async (at: Date, expected?: any) => { seen = { at, expected }; return { published, detail: published ? 'post count 5 → 6; caption matches' : 'post count did not change within 30 s' }; } });
+      const stager = fakeMedia();
+      const outcome = await workerFor(checker, stager).reconcile(id);
+      const after = await jobRow(id);
+      assert.deepEqual([+seen!.at, seen!.expected.postCountBefore, seen!.expected.windowMs, seen!.expected.mediaKind], [+row.startedAt!, 5, 30_000, 'REEL'], kind);
+      assert.deepEqual(stager.staged, []); assert.equal(checker.sharePresses, 0);
+      assert.ok(!checker.steps.some(s => ['open', 'select', 'caption', 'boundary', 'share'].includes(s)), checker.steps.join());
+      if (published) {
+        assert.equal(outcome.status, 'COMPLETED'); assert.equal(after.status, 'COMPLETED'); assert.equal(after.verificationResult, 'MANUAL_CONFIRMED');
+      } else {
+        assert.equal(after.status, 'NEEDS_ATTENTION'); assert.equal((after.result as any).reconcile.attempts, 1);
+        assert.match(after.reason!, /Menunggu Reel diselesaikan manual/);
+      }
+    }
+    console.log('PASS Reel stop before Share: discard frees the phone, About draft and unknown composer get manual checks, account held for the day, MANUAL_CONFIRMED read-only');
     console.log('PASS Reel worker: claim precedes tap; revoke, pause, lost lease, missing counter, replay and legacy protected');
   } finally { await fsp.unlink(reelPath); }
 

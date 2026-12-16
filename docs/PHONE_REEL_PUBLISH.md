@@ -19,6 +19,8 @@ Kedua tombol pada popup **Pembaruan terhadap audio asli Anda** langsung menerbit
 | `disable_meta_ai` | Pilih **Nonaktifkan dan bagikan**. Tolak penggunaan audio asli untuk membuat video di Meta AI. Suara Reel tetap ada. |
 | `allow_meta_ai` | Pilih **Bagikan**. Izinkan penggunaan audio asli untuk membuat video di Meta AI. |
 
+Akun publik yang belum pernah memposting Reel bisa menampilkan **Tentang Reels** setelah **Selanjutnya**. Lembar itu tidak punya pilihan menolak Meta AI, dan **Bagikan** di sana langsung menerbitkan Reel dengan izin audio asli bawaan. Hanya `allow_meta_ai` yang menekannya, lalu menjawab popup audio berikutnya dengan **Bagikan** bila muncul. Mode lain menekan **Batal**, menyimpan Reel sebagai draf dan berhenti dengan `REEL_MANUAL_REVIEW`. Penyelesaian manual dicek otomatis (lihat bagian berikut).
+
 Pilihan di popup berlaku juga untuk Reel berikutnya pada akun tersebut. Jika popup tidak muncul, ketiga mode mengizinkan tombol **Bagikan** yang dikenali pada halaman Reel. RockBase tidak membuka pengaturan untuk mengubah atau membuktikan preferensi sebelumnya. Jika preferensi tertentu wajib berlaku, periksa sendiri di Instagram terlebih dahulu.
 
 ## Mengaktifkan setelah disetujui
@@ -30,6 +32,15 @@ Pilihan di popup berlaku juga untuk Reel berikutnya pada akun tersebut. Jika pop
 
 ## Memastikan hasil
 
-Satu percobaan Bagikan per akun per hari WIB, termasuk foto. RockBase memeriksa profil, jumlah posting bertambah satu, Reel teratas, pemilik di detail dan caption lengkap setelah normalisasi. Caption yang terpotong, posting disematkan atau unggahan yang lambat dapat menghalangi konfirmasi. `AMBIGUOUS` berarti kemungkinan sudah terbit dan tidak pernah dikirim ulang. Jika Bagikan selesai tetapi hasil belum terbaca, RockBase mengecek ulang profil secara read-only sekitar 10 menit, 30 menit dan 2 jam kemudian (08.00–22.00 WIB). Hasil yang cocok menjadi `COMPLETED` / `RECONCILED`. Setelah tiga kali tidak cocok, atau jika Bagikan terputus, periksa Instagram manual. `REEL_AUDIO_REVIEW` dan `REEL_MANUAL_REVIEW` berarti proses berhenti sebelum publikasi. Tawaran Status WhatsApp hanya boleh ditolak.
+Satu percobaan Bagikan per akun per hari WIB, termasuk foto. RockBase memeriksa profil, jumlah posting bertambah satu, Reel teratas, pemilik di detail dan caption lengkap setelah normalisasi. Caption yang terpotong, posting disematkan atau unggahan yang lambat dapat menghalangi konfirmasi. `AMBIGUOUS` berarti kemungkinan sudah terbit dan tidak pernah dikirim ulang. Jika Bagikan selesai tetapi hasil belum terbaca, RockBase mengecek ulang profil secara read-only sekitar 10 menit, 30 menit dan 2 jam kemudian (08.00–22.00 WIB). Hasil yang cocok menjadi `COMPLETED` / `RECONCILED`. Setelah tiga kali tidak cocok, atau jika Bagikan terputus, periksa Instagram manual. Tawaran Status WhatsApp hanya boleh ditolak.
 
-Sebelum memperluas penggunaan, uji satu Reel yang disetujui dan cocokkan akun, video, caption, suara, jumlah posting serta pelepasan HP. Uji otomatis menggunakan data layar dan perangkat simulasi, bukan bukti publikasi langsung. Jalankan `test:android-instagram-458`, `test:android-instagram` dan `test:android-phone-batch` lewat npm di backend hanya dengan database uji terpisah.
+`REEL_AUDIO_REVIEW` dan `REEL_MANUAL_REVIEW` berarti proses berhenti sebelum publikasi:
+
+- **HP sudah bersih** (`draftDiscarded: true`): Reel yang belum dibagikan dibuang lewat dialog **Simpan draf?** (pilihan **Mulai dari awal**, dua bentuk dialog dikenali) dan Instagram kembali ke profil akun. HP langsung lanjut ke akun berikutnya. Pekerjaan bisa diantrekan ulang.
+- **Draf disimpan di HP** (Tentang Reels) atau layar tidak dikenali (HP ditahan): akun dianggap sudah memakai jatah hari itu, jadi RockBase tidak memposting Reel lain di sampingnya. Profil dicek read-only sekitar 20 menit, 2 jam dan 6 jam kemudian. Jika Reel itu sudah diselesaikan manual, pekerjaan menjadi `COMPLETED` / `MANUAL_CONFIRMED`. Operator atau Hermes juga bisa meminta cek segera lewat `POST /internal/hermes/phone-posts/:id/reconcile`.
+
+Saat sesi dimulai, Instagram kadang terbuka di editor Reel sisa pekerjaan sebelumnya. RockBase menyimpannya sebagai draf (tidak pernah dibuang atau dibagikan), lalu kembali ke layar utama sebelum memulai pekerjaan baru.
+
+Kolom caption Reel di IG 458 digambar dengan Compose dan tidak terlihat di pohon aksesibilitas. RockBase mencarinya dari struktur layar (di bawah pratinjau atau sampul, di atas baris opsi pertama, placeholder abu-abu) dan baru mengetik setelah keyboard Android melayani `caption_input_text_view`. Kolom yang sudah berisi teks tidak pernah diketik ulang.
+
+Sebelum memperluas penggunaan, uji satu Reel yang disetujui dan cocokkan akun, video, caption, suara, jumlah posting serta pelepasan HP. Uji otomatis menggunakan data layar dan perangkat simulasi, bukan bukti publikasi langsung. Jalankan `test:android-instagram-458`, `test:android-reel-live`, `test:android-instagram`, `test:android-reconcile` dan `test:android-phone-batch` lewat npm di backend hanya dengan database uji terpisah.

@@ -96,10 +96,11 @@ async function recoverDeliveries() {
     if (pending.length < 100) break;
     after = pending[pending.length - 1].id;
   }
-  // Ambiguous publications get read-only re-checks (never a second Share). Bounded to recent days.
+  // Ambiguous publications and Reels left for manual completion get read-only re-checks (never a
+  // Share). Bounded to recent days.
   const ambiguous = await prisma.androidJob.findMany({
-    where: { status: 'AMBIGUOUS', type: 'ANDROID_IMAGE_POST', publishBoundaryAt: { gte: new Date(Date.now() - 3 * 86_400_000) } },
-    take: 500, orderBy: { publishBoundaryAt: 'asc' }, select: { id: true, status: true, publishBoundaryAt: true, result: true },
+    where: { status: { in: ['AMBIGUOUS', 'NEEDS_ATTENTION'] }, type: 'ANDROID_IMAGE_POST', startedAt: { gte: new Date(Date.now() - 3 * 86_400_000) } },
+    take: 500, orderBy: { startedAt: 'asc' }, select: { id: true, status: true, publishBoundaryAt: true, result: true },
   });
   for (const item of ambiguous) {
     const state = reconcileState(item.result);

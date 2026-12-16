@@ -82,6 +82,31 @@ async function main() {
     const device = await db.androidDevice.findUniqueOrThrow({ where: { id: phone.id } });
     assert.equal(device.status, 'READY'); assert.equal(device.leaseOwner, null);
     console.log('PASS re-check: due time, ATTENTION and busy phone wait; own slot under lease; phone released');
+    // A Reel left for manual completion is checked the same way (NEEDS_ATTENTION, manual flag).
+    answer = 'COMPLETED'; calls.length = 0;
+    const manualJob = await db.androidJob.create({ data: { accountId: account.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'NEEDS_ATTENTION', verificationResult: 'REEL_MANUAL_REVIEW', approvedAt: minutes(-40), startedAt: minutes(-30), caption: 'QA',
+      mediaPath: 'qa.mp4', result: { postCountBefore: 3, draftDiscarded: false, reconcile: { dueAt: minutes(-1).toISOString(), attempts: 0, limit: 3, manual: true } } } });
+    assert.equal((await scheduler.run(manualJob.id)).status, 'COMPLETED');
+    assert.deepEqual(calls.map(c => c.id), [manualJob.id]);
+    console.log('PASS manual completion check routed to the read-only runner under the phone lease');
+  }
+  // Daily limit: a Reel kept as a draft today (or confirmed manual post) holds the account.
+  {
+    const other = await db.socialAccount.create({ data: { workspaceId: workspace.id, username: 'held', platform: 'Instagram',
+      homeDeviceId: phone.id, executionEngine: 'android', androidHealth: 'HEALTHY', androidUserId: 0 } });
+    const next = (key: string) => db.androidJob.create({ data: { accountId: other.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'QUEUED', approvedAt: new Date(), pace: 'cepat', caption: 'QA', idempotencyKey: key } });
+    const discarded = await db.androidJob.create({ data: { accountId: other.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'NEEDS_ATTENTION', verificationResult: 'REEL_MANUAL_REVIEW', startedAt: new Date(), result: { draftDiscarded: true } } });
+    const gate = (scheduler as any).pacingGate.bind(scheduler);
+    const fresh = await next('held-1');
+    assert.notEqual((await gate(fresh)).action, 'skip', 'a discarded draft does not hold the account');
+    await db.androidJob.update({ where: { id: discarded.id }, data: { result: { draftDiscarded: false } } });
+    assert.equal((await gate(fresh)).action, 'skip', 'a kept draft holds the account');
+    await db.androidJob.update({ where: { id: discarded.id }, data: { status: 'COMPLETED', verificationResult: 'MANUAL_CONFIRMED' } });
+    assert.equal((await gate({ ...fresh, pace: null })).action, 'skip', 'a confirmed manual post counts (unpaced too)');
+    console.log('PASS daily limit counts kept drafts and confirmed manual posts, not discarded drafts');
   }
 
   const app = express();
@@ -106,7 +131,17 @@ async function main() {
     const spent = await ambiguous({ dueAt: minutes(-60).toISOString(), attempts: 3, limit: 3, detail: 'not confirmed' });
     const rearmed = await (await post(spent.id)).json() as any;
     assert.deepEqual([rearmed.job.reconcile.state, rearmed.job.reconcile.attempts, rearmed.job.reconcile.limit], ['pending', 3, 4]);
-    console.log('PASS agent re-check request: only crossed AMBIGUOUS posts, one more attempt, delivery queued');
+    const manual = await db.androidJob.create({ data: { accountId: account.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'NEEDS_ATTENTION', verificationResult: 'REEL_AUDIO_REVIEW', startedAt: new Date(), caption: 'QA', result: { postCountBefore: 4 } } });
+    const manualArmed = await (await post(manual.id)).json() as any;
+    assert.deepEqual([manualArmed.job.reconcile.state, manualArmed.job.reconcile.manual], ['pending', true]);
+    const noBaseline = await db.androidJob.create({ data: { accountId: account.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'NEEDS_ATTENTION', verificationResult: 'REEL_MANUAL_REVIEW', caption: 'QA', result: {} } });
+    assert.equal((await post(noBaseline.id)).status, 409);
+    const otherAttention = await db.androidJob.create({ data: { accountId: account.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST',
+      status: 'NEEDS_ATTENTION', verificationResult: 'SCREEN_EXPECTATION_FAILED', caption: 'QA', result: { postCountBefore: 1 } } });
+    assert.equal((await post(otherAttention.id)).status, 409);
+    console.log('PASS agent re-check request: crossed AMBIGUOUS posts and Reels left for manual completion only, delivery queued');
   } finally { server.close(); await db.$disconnect(); }
 }
 main().then(() => process.exit(0)).catch(e => { console.error(e); process.exit(1); });

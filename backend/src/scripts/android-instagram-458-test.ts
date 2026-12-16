@@ -72,6 +72,22 @@ function fakeClock(): AdapterClock & { slept: number } {
 const near = (a: { x: number; y: number }, b: { x: number; y: number }, tol = 3) => Math.abs(a.x - b.x) <= tol && Math.abs(a.y - b.y) <= tol;
 
 async function main() {
+  for (const scenario of ['redmi', 'extra-control', 'foreign-row', 'moved', 'wrong-name']) {
+    const nodes: UiNode[] = JSON.parse(await fsp.readFile(path.join(F458, 'logout-redmi-999.json'), 'utf8'));
+    const row = nodes.find(n => n.resourceId.endsWith('/primary_button_row'))!;
+    if (scenario === 'extra-control') nodes.push({...row,resourceId:'other:id/continue'});
+    if (scenario === 'foreign-row') row.resourceId = 'other:id/primary_button_row';
+    if (scenario === 'moved') row.bounds.y2 = 1200;
+    const tr = new Fake458Transport([]);
+    Object.assign(tr, { ownsUntitledDialog: async () => true });
+    tr.focusedPackage = async () => tr.taps.length ? 'com.instagram.android' : null as any;
+    tr.dumpHierarchy = async () => tr.taps.length ? load(tr.taps.length === 1 ? 'feed-u0.xml' : 'own-profile-u0.xml') : nodes;
+    const adapter = new AdbInstagramUiAdapter('test', tr, 999, fakeClock());
+    const clear = await adapter.recoverSwitchLogout(scenario === 'wrong-name' ? 'wrong' : 'sample_account','arnoldkawat');
+    assert.equal(clear,scenario === 'redmi',scenario);
+    assert.deepEqual(tr.taps,clear ? [{x:540,y:1433},{x:972,y:2153}] : []);
+  }
+  console.log('PASS Redmi Dual App logout replay and negative controls');
   // IG 458 u999: both original-audio choices publish. Neither is a Next button.
   {
     const [gallery, editor, privacy, details, editing, audio, discard, reuse] = await Promise.all(
@@ -293,6 +309,39 @@ async function main() {
     assert.deepEqual(tr.taps, []); assert.deepEqual(tr.texts, []);
   }
   console.log('PASS logout recovery: one Back on stable named notice only; verify original profile and slot');
+  // Redmi: the informational body itself is clickable. After dismissal IG returns to Home.
+  for (const scenario of ['feed', 'changed-feed', 'other-profile', 'other-slot', 'login-field', 'duplicate', 'unknown-button', 'stuck-alert']) {
+    const tr = new Fake458Transport(['own-profile-u0.xml']);
+    const adapter = new AdbInstagramUiAdapter('423e3dda', tr, 0, fakeClock());
+    const alert = notice('budikanebo');
+    alert[1].clickable = true;
+    alert[2].enabled = true;
+    alert[1].center = { x: 540, y: 1145 };
+    alert[2].center = { x: 540, y: 1433 };
+    alert[2].bounds = { x1: 100, y1: 1380, x2: 980, y2: 1486 };
+    if (scenario === 'login-field') alert.push({ ...alert[1], className: 'android.widget.EditText', text: '' });
+    if (scenario === 'duplicate') alert.push(alert[2]);
+    if (scenario === 'unknown-button') alert[2].resourceId = 'other:id/primary_button';
+    let feedReads = 0;
+    tr.focusedPackage = async () => tr.taps.length ? (scenario === 'other-slot' ? 'other.app' : 'com.instagram.android') : null as any;
+    Object.assign(tr, { ownsUntitledDialog: async () => true });
+    tr.dumpHierarchy = async () => {
+      if (!tr.taps.length || scenario === 'stuck-alert') return alert;
+      if (tr.taps.length === 1) {
+        if (++feedReads > 1 && scenario === 'changed-feed') return [];
+        return load('feed-u0.xml');
+      }
+      return load(scenario === 'other-profile' ? 'own-profile-u999.xml' : 'own-profile-u0.xml');
+    };
+    const recovered = await adapter.recoverSwitchLogout('budikanebo', 'arnoldkawat');
+    assert.equal(recovered, scenario === 'feed', scenario);
+    const expected = ['login-field','duplicate','unknown-button'].includes(scenario) ? 0 : ['feed','other-profile'].includes(scenario) ? 2 : 1;
+    assert.equal(tr.taps.length, expected, scenario);
+    if (expected) assert.deepEqual(tr.taps[0], alert[2].center);
+    if (expected === 2) assert.deepEqual(tr.taps[1], {x:972,y:2153});
+    assert.equal(tr.backs,0); assert.deepEqual(tr.texts,[]);
+  }
+  console.log('PASS named logout on clickable body: stable Oke, safe Home to Profile, wrong identity blocked');
 
   const checkProfile = new Fake458Transport(['own-profile-u0.xml']);
   const review = new AdbInstagramUiAdapter('423e3dda', checkProfile, 0, fakeClock());

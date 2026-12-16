@@ -1,0 +1,344 @@
+[
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/save_draft_button",
+    "contentDesc": "Simpan draf",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 44,
+      "y1": 2094,
+      "x2": 518,
+      "y2": 2168
+    },
+    "center": {
+      "x": 281,
+      "y": 2131
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/share_button",
+    "contentDesc": "Selanjutnya",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 562,
+      "y1": 2094,
+      "x2": 1036,
+      "y2": 2168
+    },
+    "center": {
+      "x": 799,
+      "y": 2131
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/background_dimmer",
+    "contentDesc": "Abaikan",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 0,
+      "y1": 102,
+      "x2": 1080,
+      "y2": 2168
+    },
+    "center": {
+      "x": 540,
+      "y": 1135
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_scroll_view",
+    "contentDesc": "",
+    "className": "android.widget.ScrollView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 0,
+      "y1": 656,
+      "x2": 1080,
+      "y2": 2168
+    },
+    "center": {
+      "x": 540,
+      "y": 1412
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_container",
+    "contentDesc": "",
+    "className": "android.view.ViewGroup",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 0,
+      "y1": 656,
+      "x2": 1080,
+      "y2": 2168
+    },
+    "center": {
+      "x": 540,
+      "y": 1412
+    }
+  },
+  {
+    "text": "Tentang Reels",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_title",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 678,
+      "x2": 992,
+      "y2": 769
+    },
+    "center": {
+      "x": 540,
+      "y": 724
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_icon1",
+    "contentDesc": "",
+    "className": "android.widget.ImageView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 857,
+      "x2": 154,
+      "y2": 923
+    },
+    "center": {
+      "x": 121,
+      "y": 890
+    }
+  },
+  {
+    "text": "Reel Anda akan dibagikan secara publik sehingga siapa pun bisa menemukan dan melihatnya.",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_text1",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 220,
+      "y1": 835,
+      "x2": 992,
+      "y2": 975
+    },
+    "center": {
+      "x": 606,
+      "y": 905
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_icon2",
+    "contentDesc": "",
+    "className": "android.widget.ImageView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 1063,
+      "x2": 154,
+      "y2": 1129
+    },
+    "center": {
+      "x": 121,
+      "y": 1096
+    }
+  },
+  {
+    "text": "Karena akun Anda publik, siapa saja bisa membuat konten dengan audio asli Anda di Instagram, Facebook, dan aplikasi serta situs web Meta AI. Pelajari selengkapnya",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_text2",
+    "contentDesc": "Karena akun Anda publik, siapa saja bisa membuat konten dengan audio asli Anda di Instagram, Facebook, dan aplikasi serta situs web Meta AI. Pelajari selengkapnya",
+    "className": "android.widget.TextView",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 220,
+      "y1": 1041,
+      "x2": 992,
+      "y2": 1226
+    },
+    "center": {
+      "x": 606,
+      "y": 1134
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_icon3",
+    "contentDesc": "",
+    "className": "android.widget.ImageView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 1314,
+      "x2": 154,
+      "y2": 1380
+    },
+    "center": {
+      "x": 121,
+      "y": 1347
+    }
+  },
+  {
+    "text": "Siapa saja bisa menggunakan semua atau sebagian reel Anda dalam fitur, seperti remix, rangkaian, template, iklan dan stiker, serta mengunduh media Anda sebagai bagian dari reel atau cerita mereka.",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_text3",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 220,
+      "y1": 1292,
+      "x2": 992,
+      "y2": 1520
+    },
+    "center": {
+      "x": 606,
+      "y": 1406
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_icon4",
+    "contentDesc": "",
+    "className": "android.widget.ImageView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 1608,
+      "x2": 154,
+      "y2": 1674
+    },
+    "center": {
+      "x": 121,
+      "y": 1641
+    }
+  },
+  {
+    "text": "Anda bisa menonaktifkan penggunaan ulang untuk setiap reel atau mengubah default untuk penggunaan ulang dan audio asli di pengaturan Anda.",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_text4",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 220,
+      "y1": 1586,
+      "x2": 992,
+      "y2": 1770
+    },
+    "center": {
+      "x": 606,
+      "y": 1678
+    }
+  },
+  {
+    "text": "Pelajari selengkapnya tentang Reels.",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_learn_more",
+    "contentDesc": "Pelajari selengkapnya tentang Reels di Pusat Bantuan",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 1836,
+      "x2": 992,
+      "y2": 1885
+    },
+    "center": {
+      "x": 540,
+      "y": 1861
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_share_button",
+    "contentDesc": "Bagikan",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 1973,
+      "x2": 992,
+      "y2": 2094
+    },
+    "center": {
+      "x": 540,
+      "y": 2034
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/clips_nux_sheet_cancel_button",
+    "contentDesc": "Batal",
+    "className": "android.widget.FrameLayout",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 88,
+      "y1": 2105,
+      "x2": 992,
+      "y2": 2168
+    },
+    "center": {
+      "x": 540,
+      "y": 2137
+    }
+  },
+  {
+    "text": "Reel baru",
+    "resourceId": "com.instagram.android:id/action_bar_title",
+    "contentDesc": "Reel baru",
+    "className": "android.widget.TextView",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 198,
+      "y1": 146,
+      "x2": 445,
+      "y2": 211
+    },
+    "center": {
+      "x": 322,
+      "y": 179
+    }
+  }
+]
