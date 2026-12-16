@@ -7,6 +7,8 @@ import { phoneScreenOff } from './PhoneScreenOff';
 import { logActivity } from './ActivityLogService';
 import { decidePacing, paceProfile, wibDayStart } from './PhonePostPacing';
 import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
+import { reconcilePending, reconcileState } from './instagram/PublishReconcile';
+import { resolveActiveWindow } from '../config/pacing';
 import { InstagramAndroidWorker, InstagramJobOutcome } from './instagram/InstagramAndroidWorker';
 
 export const androidIdleGraceMinutes = () => {
@@ -19,7 +21,7 @@ export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FA
   /** WAITING only: earliest moment worth re-checking (the queue sleeps until then, capped). */
   retryAt?: Date };
 
-export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; }
+export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; reconcile?(jobId: string): Promise<InstagramJobOutcome>; }
 export type InstagramRunnerFactory = (serial: string, androidUserId?: number) => InstagramRunner;
 
 /**
@@ -69,6 +71,7 @@ export class AndroidScheduler {
     if (job.status === 'COMPLETED' || job.status === 'INTERRUPTED' || job.status === 'SKIPPED' || job.status === 'FAILED') {
       return { status: 'SKIPPED', reason: `Job already ${job.status}` };
     }
+    if (job.type === 'ANDROID_IMAGE_POST' && reconcilePending(job.status, job.publishBoundaryAt, job.result)) return this.reconcileJob(jobId);
     if (job.type === 'ANDROID_IMAGE_POST') {
       // Drafts are operator work-in-progress: they must never traverse the ADB path before approval,
       // and a job that crossed the publish boundary is never re-attempted automatically.
@@ -241,6 +244,70 @@ export class AndroidScheduler {
           // A prepared post keeps the device booted for its hold window instead of starting the
           // idle countdown immediately; sweepPreparedHolds() starts that countdown when it expires.
           data: { status: 'READY', idleSince: pending || prepared ? null : new Date() } });
+      }
+      await lease.release();
+    }
+  }
+
+  /**
+   * Read-only re-check of an AMBIGUOUS phone post on its own phone, under a normal device lease and
+   * inside active hours. Never stages media or presses Share; the worker claims each attempt.
+   */
+  private async reconcileJob(jobId: string): Promise<AndroidOutcome> {
+    const job = await this.prisma.androidJob.findUnique({ where: { id: jobId }, include: { account: true, device: true } });
+    const state = job && reconcileState(job.result);
+    if (!job || !state || !reconcilePending(job.status, job.publishBoundaryAt, job.result)) return { status: 'SKIPPED', reason: 'No publication re-check pending' };
+    const later = (minutes: number, reason: string): AndroidOutcome => ({ status: 'WAITING', reason, retryAt: new Date(Date.now() + minutes * 60_000) });
+    const due = new Date(state.dueAt);
+    if (due.getTime() > Date.now()) return { status: 'WAITING', reason: 'Publication re-check scheduled', retryAt: due };
+    const window = resolveActiveWindow(new Date());
+    if (!window.within) return { status: 'WAITING', reason: 'Publication re-check waits for active hours', retryAt: window.nextStart };
+    if (job.device.kind !== 'PHYSICAL' || !job.device.enabled || job.account.homeDeviceId !== job.deviceId) {
+      return { status: 'SKIPPED', reason: 'Publication re-check needs the original enabled phone' };
+    }
+    if (job.device.status !== 'READY') return later(5, `Phone ${job.device.status}; re-check waits for READY`);
+    const lease = await this.leases.acquire(job.deviceId, jobId);
+    if (!lease) return later(2, 'Phone in use; re-check waits');
+    let busy = false;
+    let restoreScreen: (() => Promise<void>) | undefined;
+    try {
+      const serial = await this.runtime.resolveSerial(job.device.avdName);
+      if (!serial || !await this.runtime.health(serial)) return later(5, 'Phone not reachable; re-check waits');
+      const device = await this.devices.refresh(job.deviceId);
+      if (device.status !== 'READY') return later(5, `Phone ${device.status}; re-check waits for READY`);
+      await lease.assertOwner();
+      const claimed = await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, status: 'READY' },
+        data: { status: 'BUSY', idleSince: null } });
+      if (!claimed.count) return later(2, 'Phone no longer READY; re-check waits');
+      busy = true;
+      if (await phoneScreenOff.enabled(device)) {
+        try {
+          if (device.hardwareSerial !== serial) throw new Error('Periksa identitas HP.');
+          restoreScreen = await phoneScreenOff.start(serial);
+        } catch (e: any) { return later(10, `Screen Off: ${e.message}`); }
+      }
+      const runner = this.instagramFactory(serial, job.account.androidUserId ?? 0);
+      if (!runner.reconcile) return { status: 'SKIPPED', reason: 'This runner cannot re-check publications' };
+      const outcome = await runner.reconcile(jobId);
+      this.activity(jobId, job.account.workspaceId, job.account.id, 'reconcile', outcome.status.toLowerCase(), { reason: outcome.reason ?? null });
+      const next = outcome.status === 'AMBIGUOUS' && reconcileState(outcome.result);
+      if (next && !next.done && next.attempts < next.limit) return { status: 'WAITING', reason: outcome.reason, retryAt: new Date(next.dueAt) };
+      return { status: outcome.status, reason: outcome.reason, result: outcome.result };
+    } catch (error: any) {
+      const reason = `Publication re-check failed: ${error?.message || String(error)}`;
+      this.activity(jobId, job.account.workspaceId, job.account.id, 'reconcile', 'error', { reason });
+      return later(10, reason);
+    } finally {
+      if (restoreScreen) {
+        try { await restoreScreen(); } catch (e: any) {
+          await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, status: 'BUSY' },
+            data: { status: 'ATTENTION', lastError: `Screen Off: ${e.message}` } });
+        }
+      }
+      if (busy) {
+        const pending = await this.prisma.androidJob.count({ where: { deviceId: job.deviceId, status: 'QUEUED' } });
+        await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, status: 'BUSY' },
+          data: { status: 'READY', idleSince: pending ? null : new Date() } });
       }
       await lease.release();
     }

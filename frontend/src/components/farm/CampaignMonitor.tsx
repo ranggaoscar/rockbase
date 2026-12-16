@@ -4,12 +4,16 @@ import api from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
+type ReelMode = 'direct_only' | 'disable_meta_ai' | 'allow_meta_ai'
 type Job = {
+  reelPublish?: ReelMode | null
   jobId: string; username: string; phone: string; phoneId: string; phoneStatus: string; slot: string
   loginRequired: boolean; status: string; verificationResult: string | null; mediaKind: 'PHOTO' | 'REEL'
   notBefore: string | null; crossed: boolean; waiting: boolean
+  reconcile?: { state: 'pending' | 'exhausted' | 'confirmed'; attempts: number; limit: number; nextAt: string | null } | null
 }
 type Campaign = {
+  reelPublishMode?: ReelMode | null
   key: string; publishApproved: boolean; rejectedCount: number; resumable: number; revision: string; plan: Job[]
 }
 type View = { batches: { key: string; total: number }[]; selected: Campaign | null }
@@ -30,9 +34,34 @@ const filters = {
   'Perlu dicek': review,
   'Dilewati': (j: Job) => j.status === 'SKIPPED',
 }
+function autoReel(job: Job, batch: Campaign) {
+  return batch.publishApproved && job.mediaKind === 'REEL' && !!job.reelPublish && job.reelPublish === batch.reelPublishMode
+}
+function mediaLabel(job: Job, batch: Campaign) {
+  if (job.mediaKind !== 'REEL') return 'Foto'
+  if (!job.reelPublish) return 'Reel · manual'
+  if (job.crossed || job.status === 'SKIPPED' || review(job)) return 'Reel'
+  return autoReel(job, batch) ? 'Reel · otomatis' : 'Reel · izin berubah'
+}
+function publishNotice(batch: Campaign, resume = false) {
+  if (!batch.publishApproved) return 'Publikasi otomatis nonaktif.'
+  const pending = batch.plan.filter(j => !j.crossed && (j.status === 'PAUSED' || (!resume && canPause(j))))
+  const photos = pending.some(j => j.mediaKind === 'PHOTO')
+  const reels = pending.some(j => autoReel(j, batch))
+  if (!reels && !photos) return pending.length ? 'Reel perlu ditinjau manual.' : ''
+  const kind = photos && reels ? 'Foto dan Reel yang disetujui' : photos ? 'Foto' : 'Reel yang disetujui'
+  const note = `${kind} bisa terbit otomatis saat jadwal tiba.`
+  if (!reels) return pending.some(j => j.mediaKind === 'REEL') ? `${note} Reel perlu ditinjau manual.` : note
+  if (batch.reelPublishMode === 'direct_only') return `${note} Jika muncul pilihan audio, RockBase berhenti.`
+  const choice = batch.reelPublishMode === 'disable_meta_ai' ? 'menolak' : 'mengizinkan'
+  return `${note} Jika diminta, RockBase ${choice} penggunaan audio asli di Meta AI untuk Reel ini dan berikutnya di akun tersebut.`
+}
 function label(j: Job) {
-  if (j.status === 'COMPLETED') return 'Selesai'
+  if (j.status === 'COMPLETED') return j.verificationResult === 'RECONCILED' ? 'Selesai · terkonfirmasi saat cek ulang' : 'Selesai'
   if (j.status === 'PUBLISHING') return 'Memeriksa hasil kirim'
+  if (j.status === 'AMBIGUOUS' && j.reconcile?.state === 'pending') {
+    return `Dicek ulang otomatis${j.reconcile.nextAt ? ` ${time.format(new Date(j.reconcile.nextAt))}` : ''} · jangan kirim ulang`
+  }
   if (j.status === 'AMBIGUOUS' || j.crossed) return 'Cek hasil di Instagram · jangan kirim ulang'
   if (j.verificationResult === 'BATCH_PAUSED') return 'Jeda saat diproses · cek draft di HP'
   if (j.verificationResult === 'REEL_AUDIO_REVIEW') return 'Cek audio Reel di HP'
@@ -142,7 +171,7 @@ export default function CampaignMonitor() {
     {batch && <>
       {confirmation && <div className="mt-3 space-y-3 rounded-lg bg-secondary p-3 text-sm" role="group" aria-label="Konfirmasi campaign">
         <p className="break-all font-semibold">{key}</p>
-        <p>{confirmResume ? `Kembalikan ${confirmation.batch.resumable} posting ke antrean? ${confirmation.batch.publishApproved ? 'Foto bisa langsung dipublikasikan jika jadwal sudah tiba.' : 'Publikasi otomatis nonaktif.'} Posting yang dilewati tidak diulang.`
+        <p>{confirmResume ? `Kembalikan ${confirmation.batch.resumable} posting ke antrean? ${publishNotice(confirmation.batch, true)} Posting yang dilewati tidak diulang.`
           : 'Jeda antrean ini? Draft yang sedang disiapkan perlu diperiksa manual. Posting yang sudah masuk tahap kirim tidak bisa ditarik.'}</p>
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={() => setConfirmation(undefined)}>Batal</Button>
           <Button disabled={busy} variant={confirmResume && confirmation.batch.publishApproved ? 'ember' : 'default'} onClick={apply}>{busy ? 'Menyimpan…' : confirmResume ? 'Ya, lanjutkan antrean' : 'Ya, jeda'}</Button></div>
@@ -157,7 +186,7 @@ export default function CampaignMonitor() {
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm">
         {login > 0 && <button className="font-medium text-amber-300 underline underline-offset-4" onClick={() => { setOpen(true); setFilter('Login ulang') }}>{login} perlu login ulang</button>}
-        <p className="text-muted-foreground">{batch.publishApproved ? 'Publikasi foto aktif' : 'Publikasi otomatis nonaktif'} · Reel perlu ditinjau manual.{batch.rejectedCount > 0 && ` ${batch.rejectedCount} entri ditolak sebelum masuk antrean.`}</p>
+        <p className="text-muted-foreground">{publishNotice(batch)}{batch.rejectedCount > 0 && ` ${batch.rejectedCount} entri ditolak sebelum masuk antrean.`}</p>
       </div>
       {open && <div className="mt-4 border-t border-border pt-3">
         <div className="flex flex-wrap gap-1" aria-label="Filter posting" role="group">{(Object.keys(filters) as (keyof typeof filters)[]).map(name =>
@@ -174,7 +203,7 @@ export default function CampaignMonitor() {
               <span className="ml-auto text-muted-foreground">{group.filter(j => j.status === 'COMPLETED').length}/{group.length} selesai</span>
             </div>
             <ul className="divide-y divide-border">{visible.map(j => <li key={j.jobId} className="grid items-center gap-x-3 gap-y-1 px-1 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10rem] sm:px-3">
-              <div className="min-w-0"><span className="break-all text-base font-medium">@{j.username}</span><span className="block text-muted-foreground">{j.slot} · {j.mediaKind === 'REEL' ? 'Reel' : 'Foto'}</span></div>
+              <div className="min-w-0"><span className="break-all text-base font-medium">@{j.username}</span><span className="block text-muted-foreground">{j.slot} · {mediaLabel(j, batch)}</span></div>
               <div className={cn(review(j) || j.loginRequired ? 'text-amber-300' : j.status === 'COMPLETED' ? 'text-primary' : running(j) && 'text-sky-300')}>{label(j)}{j.loginRequired && <strong className="block font-medium">Perlu login ulang</strong>}</div>
               <span className="text-muted-foreground sm:text-right">{j.notBefore ? `Jadwal ${time.format(new Date(j.notBefore))} WIB` : 'Tanpa jadwal'}</span>
             </li>)}</ul>

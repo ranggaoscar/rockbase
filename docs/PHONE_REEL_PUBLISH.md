@@ -1,0 +1,35 @@
+# Instagram Reels lewat HP Android
+
+Hermes menyiapkan video dan caption, lalu mengirim pekerjaan ke RockBase. Setelah diterima, antrean dan worker RockBase yang menjalankan jadwal. Chat dan LLM tidak perlu terus aktif. PC, Redis, worker dan sambungan HP tetap diperlukan.
+
+## Cek sebelum digunakan
+
+1. Pastikan API dan worker di PC tujuan memakai versi yang sama. Periksa `GET /internal/hermes/phones` dengan autentikasi internal. Jika `reelPublishMode` tidak ada, jangan anggap build tersebut bisa menerbitkan Reel. Jika `null`, publikasi Reel otomatis tidak aktif.
+2. Pastikan HP fisik terdaftar, profil sudah dipetakan ke slot yang benar, status akun `HEALTHY` dan HP siap. Gunakan Instagram 458 bahasa Indonesia, mode terang, tampilan 1080 × 2400. Android harus tetap aktif dan tidak terkunci. [Screen Off](PHONE_SCREEN_OFF.md) hanya untuk panel yang sudah lolos uji.
+3. Siapkan MP4 vertikal H.264 yuv420p, 1–90 detik, maksimal 100 MiB, audio AAC opsional. `ffprobe` harus tersedia di PATH. Gunakan caption ASCII, boleh beberapa baris. Ikuti [kontrak API](AGENT_API.md) untuk file dan autentikasi.
+4. Untuk gladi, **jangan** aktifkan publikasi atau mengirim `reelPublish`. Uji hanya satu pekerjaan terisolasi. Jangan mengaktifkan ulang antrean lama.
+
+## Keputusan pemilik akun
+
+Kedua tombol pada popup **Pembaruan terhadap audio asli Anda** langsung menerbitkan Reel. Pilih kebijakan sesuai izin pemilik akun sebelum menjadwalkan konten:
+
+| Mode | Jika popup audio muncul |
+| --- | --- |
+| `direct_only` | Berhenti sebelum memilih apa pun. |
+| `disable_meta_ai` | Pilih **Nonaktifkan dan bagikan**. Tolak penggunaan audio asli untuk membuat video di Meta AI. Suara Reel tetap ada. |
+| `allow_meta_ai` | Pilih **Bagikan**. Izinkan penggunaan audio asli untuk membuat video di Meta AI. |
+
+Pilihan di popup berlaku juga untuk Reel berikutnya pada akun tersebut. Jika popup tidak muncul, ketiga mode mengizinkan tombol **Bagikan** yang dikenali pada halaman Reel. RockBase tidak membuka pengaturan untuk mengubah atau membuktikan preferensi sebelumnya. Jika preferensi tertentu wajib berlaku, periksa sendiri di Instagram terlebih dahulu.
+
+## Mengaktifkan setelah disetujui
+
+- Tinjau antrean foto lebih dulu: `ANDROID_PUBLISH_APPROVED=true` juga mengizinkan publikasi foto. Tetapkan nilai itu dan `ANDROID_REEL_PUBLISH_MODE` sesuai satu mode di atas pada **API dan worker**. Muat ulang kedua proses secara aman saat tidak ada pekerjaan aktif. Tidak ada migrasi baru untuk fitur ini.
+- Baca ulang `/internal/hermes/phones`. Hanya setelah ada persetujuan untuk akun, media, caption dan pilihan audio, kirim `reelPublish` sesuai mode itu di `POST /internal/hermes/phone-posts` atau di setiap item MP4 yang disetujui pada `posts[]` di `/internal/hermes/phone-posts/batch`. Jangan isi pada foto atau di level batch. Pekerjaan lama tidak otomatis mendapat izin.
+- HTTP 202 berarti diterima, bukan terbit. Periksa `job.reelPublish` atau `plan[].reelPublish` dan status masing-masing. Jika respons hilang, periksa pekerjaan asli. Jangan mengganti kunci untuk melewati konflik. Campaign Monitor menampilkan pekerjaan otomatis, manual dan izin yang berubah.
+- Nonaktifkan publikasi Reel dengan menghapus mode dari konfigurasi kedua proses dan memuat ulang saat aman. Jeda pekerjaan tertunda terlebih dahulu. Jeda tidak membatalkan pengiriman yang sudah dimulai atau mengubah pilihan audio di Instagram.
+
+## Memastikan hasil
+
+Satu percobaan Bagikan per akun per hari WIB, termasuk foto. RockBase memeriksa profil, jumlah posting bertambah satu, Reel teratas, pemilik di detail dan caption lengkap setelah normalisasi. Caption yang terpotong, posting disematkan atau unggahan yang lambat dapat menghalangi konfirmasi. `AMBIGUOUS` berarti kemungkinan sudah terbit dan tidak pernah dikirim ulang. Jika Bagikan selesai tetapi hasil belum terbaca, RockBase mengecek ulang profil secara read-only sekitar 10 menit, 30 menit dan 2 jam kemudian (08.00–22.00 WIB). Hasil yang cocok menjadi `COMPLETED` / `RECONCILED`. Setelah tiga kali tidak cocok, atau jika Bagikan terputus, periksa Instagram manual. `REEL_AUDIO_REVIEW` dan `REEL_MANUAL_REVIEW` berarti proses berhenti sebelum publikasi. Tawaran Status WhatsApp hanya boleh ditolak.
+
+Sebelum memperluas penggunaan, uji satu Reel yang disetujui dan cocokkan akun, video, caption, suara, jumlah posting serta pelepasan HP. Uji otomatis menggunakan data layar dan perangkat simulasi, bukan bukti publikasi langsung. Jalankan `test:android-instagram-458`, `test:android-instagram` dan `test:android-phone-batch` lewat npm di backend hanya dengan database uji terpisah.

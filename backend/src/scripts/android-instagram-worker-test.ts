@@ -147,7 +147,130 @@ async function main() {
       assert.equal((await accountRow(reelAccount.id)).androidHealth, 'HEALTHY');
       assert.equal(stager.cleaned.length, 1);
     }
+    process.env.ANDROID_REEL_PUBLISH_MODE = 'disable_meta_ai';
+    for (const scenario of ['ok', 'uncertain', 'save-error', 'withdrawn', 'stale-identity', 'lost', 'revoked', 'preview', 'missing-count', 'changed-slot', 'pause', 'legacy', 'no-lease']) {
+      const name = 'reel.' + scenario.replace(/-/g, '');
+      const acct = await makeAccount(name);
+      if (scenario === 'stale-identity') await prisma.socialAccount.update({ where: { id: acct.id }, data: { androidVerifiedUsername: 'previous.user' } });
+      const item = await makeDraft(acct.id, `reel-opt-${scenario}`, { mediaPath: reelPath,
+        result: scenario === 'legacy' ? undefined : { reelPublish: 'disable_meta_ai', reelUsername: name, reelSlot: scenario === 'changed-slot' ? 999 : 0 } });
+      await prisma.androidDevice.update({ where: { id: deviceId }, data: { kind: 'PHYSICAL', status: 'BUSY', leaseJobId: item.id,
+        leaseOwner: scenario === 'no-lease' ? null : 'test-worker', leaseExpiresAt: new Date(Date.now() + 60000) } });
+      let reelTaps = 0;
+      const fake = Object.assign(new FakeAdapter(), {
+        username: scenario === 'stale-identity' ? 'previous.user' : name, readPostCount: async () => scenario === 'missing-count' ? null : 12,
+        reachPublishBoundary: async (mode?: string) => {
+          if (scenario === 'pause') await prisma.androidJob.update({ where: { id: item.id }, data: { status: 'NEEDS_ATTENTION', verificationResult: 'BATCH_PAUSED' } });
+          if (scenario === 'withdrawn') await prisma.androidJob.update({ where: { id: item.id }, data: { result: {} } });
+          if (scenario === 'lost') await prisma.androidDevice.update({ where: { id: deviceId }, data: { leaseOwner: null } });
+          return mode ? 'audio' as const : undefined;
+        },
+        pressReelShare: async (mode: string) => {
+          assert.equal(mode, 'disable_meta_ai');
+          const atTap = await jobRow(item.id);
+          assert.equal(atTap.status, 'PUBLISHING'); assert.ok(atTap.publishBoundaryAt);
+          reelTaps++;
+          if (scenario === 'uncertain') throw new Error('USB lost');
+        },
+      });
+      if (scenario === 'revoked') delete process.env.ANDROID_REEL_PUBLISH_MODE;
+      const stager = fakeMedia();
+      stager.stage = async () => ({ remote: `/sdcard/Pictures/RockBase/${item.id}.mp4`, bytes: PNG.length, sha256: mediaSha });
+      const worker = workerFor(fake, stager);
+      if (scenario === 'save-error') {
+        const finish = (worker as any).finish.bind(worker);
+        (worker as any).finish = async (...args: unknown[]) => {
+          if (args[1] === 'COMPLETED') throw new Error('Could not persist receipt');
+          return finish(...args);
+        };
+      }
+      const outcome = await worker.run(item.id, scenario === 'preview');
+      process.env.ANDROID_REEL_PUBLISH_MODE = 'disable_meta_ai';
+      const saved = await jobRow(item.id);
+      const attempted = ['ok', 'uncertain', 'save-error'].includes(scenario);
+      assert.equal(outcome.status, scenario === 'ok' ? 'COMPLETED' : attempted ? 'AMBIGUOUS' : 'NEEDS_ATTENTION', scenario);
+      assert.equal(Boolean(saved.publishBoundaryAt), attempted, scenario);
+      if (scenario !== 'legacy' && scenario !== 'withdrawn') assert.equal((saved.result as any)?.reelPublish, 'disable_meta_ai', scenario);
+      if (scenario === 'uncertain' || scenario === 'save-error') {
+        assert.equal((saved.result as any)?.reconcile, undefined, `${scenario}: interrupted Share is left to a person`);
+        assert.ok(outcome.deviceAttention, scenario);
+      }
+      await worker.run(item.id);
+      assert.equal(reelTaps, Number(attempted), scenario); assert.equal(fake.sharePresses, 0);
+    }
+    delete process.env.ANDROID_REEL_PUBLISH_MODE;
+    console.log('PASS Reel worker: claim precedes tap; revoke, pause, lost lease, missing counter, replay and legacy protected');
   } finally { await fsp.unlink(reelPath); }
+
+  // ── Re-check of an unconfirmed publication: read-only, claimed per attempt, never a second Share ──
+  {
+    await reset();
+    const acct = await makeAccount('recheck.test');
+    const draft = await makeDraft(acct.id, 'recheck-run');
+    const run = Object.assign(new FakeAdapter(), { username: 'recheck.test', readPostCount: async () => 40 });
+    run.verification = { published: null, detail: 'post count did not change within 150 s' };
+    const first = await workerFor(run).run(draft.id);
+    assert.equal(first.status, 'AMBIGUOUS'); assert.equal(first.deviceAttention, undefined);
+    assert.equal(run.sharePresses, 1);
+    const stored = (await jobRow(draft.id)).result as any;
+    assert.equal(stored.postCountBefore, 40); assert.equal(stored.mediaKind, 'PHOTO');
+    assert.equal(stored.reconcile.attempts, 0); assert.ok(Date.parse(stored.reconcile.dueAt) > Date.now() + 9 * 60_000);
+    const untouched = Object.assign(new FakeAdapter(), { username: 'recheck.test' });
+    assert.equal((await workerFor(untouched).reconcile(draft.id)).status, 'SKIPPED', 'not due yet');
+    assert.deepEqual(untouched.steps, []);
+    const makeDue = async (id: string) => {
+      const r = (await jobRow(id)).result as any;
+      await prisma.androidJob.update({ where: { id }, data: { result: { ...r, reconcile: { ...r.reconcile, dueAt: new Date(Date.now() - 1000).toISOString() } } } });
+    };
+    const boundary = (await jobRow(draft.id)).publishBoundaryAt!;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await makeDue(draft.id);
+      const miss = Object.assign(new FakeAdapter(), { username: 'recheck.test' });
+      const media = fakeMedia();
+      let seen: { at: Date; expected: any } | undefined;
+      miss.verifyPublished = async (at: Date, expected?: any) => { seen = { at, expected }; return { published: null, detail: 'post count did not change within 30 s' }; };
+      const outcome = await workerFor(miss, media).reconcile(draft.id);
+      assert.equal(outcome.status, 'AMBIGUOUS');
+      assert.deepEqual([+seen!.at, seen!.expected.postCountBefore, seen!.expected.windowMs, seen!.expected.mediaKind, seen!.expected.username],
+        [+boundary, 40, 30_000, 'PHOTO', 'recheck.test']);
+      assert.ok(!miss.steps.some(s => ['open', 'select', 'caption', 'boundary', 'share', 'verify-prepared'].includes(s)), miss.steps.join());
+      assert.equal(miss.sharePresses, 0); assert.deepEqual(media.staged, []);
+      const row = await jobRow(draft.id);
+      assert.equal(row.status, 'AMBIGUOUS'); assert.equal((row.result as any).reconcile.attempts, attempt);
+      if (attempt === 3) assert.match(row.reason!, /3x cek ulang.*jangan kirim ulang/);
+    }
+    await makeDue(draft.id);
+    const spent = Object.assign(new FakeAdapter(), { username: 'recheck.test' });
+    assert.equal((await workerFor(spent).reconcile(draft.id)).status, 'SKIPPED', 'no attempts left');
+    assert.deepEqual(spent.steps, []);
+
+    // Confirmed on re-check; a concurrent delivery cannot run the same attempt twice.
+    const other = await makeAccount('recheck.two');
+    const pending = await prisma.androidJob.create({ data: { accountId: other.id, deviceId, type: 'ANDROID_IMAGE_POST', status: 'AMBIGUOUS',
+      verificationResult: 'UNVERIFIED', caption: 'Phase 3B disposable test caption', mediaPath, mediaSha256: mediaSha, approvedAt: new Date(),
+      publishBoundaryAt: new Date(Date.now() - 12 * 60_000), idempotencyKey: 'android-image:recheck-two',
+      result: { postCountBefore: 7, mediaKind: 'PHOTO', reconcile: { dueAt: new Date(Date.now() - 1000).toISOString(), attempts: 0, limit: 3 } } } });
+    let checks = 0;
+    const racer = () => Object.assign(new FakeAdapter(), { username: 'recheck.two',
+      verifyPublished: async () => { checks++; await new Promise(r => setTimeout(r, 50)); return { published: true, detail: 'post count 7 → 8; caption matches' }; } });
+    const [a, b] = await Promise.all([workerFor(racer()).reconcile(pending.id), workerFor(racer()).reconcile(pending.id)]);
+    assert.deepEqual([a.status, b.status].sort(), ['COMPLETED', 'SKIPPED']); assert.equal(checks, 1);
+    const confirmed = await jobRow(pending.id);
+    assert.equal(confirmed.status, 'COMPLETED'); assert.equal(confirmed.verificationResult, 'RECONCILED');
+    assert.equal((confirmed.result as any).reconcile.done, true); assert.equal((confirmed.result as any).postCountBefore, 7);
+    assert.equal((await workerFor(racer()).run(pending.id)).status, 'COMPLETED'); assert.equal(checks, 1);
+
+    // Another account active and no switcher: nothing is confirmed and account health is untouched.
+    const third = await makeAccount('recheck.three');
+    const wrong = await prisma.androidJob.create({ data: { accountId: third.id, deviceId, type: 'ANDROID_IMAGE_POST', status: 'AMBIGUOUS',
+      caption: 'x', mediaPath, mediaSha256: mediaSha, approvedAt: new Date(), publishBoundaryAt: new Date(), idempotencyKey: 'android-image:recheck-three',
+      result: { postCountBefore: 1, reconcile: { dueAt: new Date(Date.now() - 1000).toISOString(), attempts: 0, limit: 3 } } } });
+    const elsewhere = Object.assign(new FakeAdapter(), { username: 'someone.else' });
+    const mismatch = await workerFor(elsewhere).reconcile(wrong.id);
+    assert.equal(mismatch.status, 'AMBIGUOUS'); assert.match(mismatch.reason!, /someone\.else/);
+    assert.ok(!elsewhere.steps.includes('verify')); assert.equal((await accountRow(third.id)).androidHealth, 'HEALTHY');
+    console.log('PASS re-check: scheduled after a clean unconfirmed Share, read-only, 3 bounded attempts, claimed once, confirms to RECONCILED');
+  }
 
   // ── 1. Identity MATCH allows progression → exactly one Share → verified SUCCESS ──
   await reset();

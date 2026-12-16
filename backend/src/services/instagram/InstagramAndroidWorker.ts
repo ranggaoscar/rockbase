@@ -1,3 +1,5 @@
+import { reelDecision, reelPublishMode, savedReelPublish } from './ReelPublish';
+import { firstReconcile, nextReconcileDue, reconcileState } from './PublishReconcile';
 import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import { PrismaClient } from '@prisma/client';
@@ -118,9 +120,20 @@ export class InstagramAndroidWorker {
 
     if (!started.count) return { status: 'SKIPPED', reason: 'Job is no longer runnable' };
     const mediaKind = phoneMediaKind(job.mediaPath);
+    const consent = job.result as { reelUsername?: string; reelSlot?: number } | null;
+    const mode = mediaKind === 'REEL' ? savedReelPublish(consent) : null;
+    const reelData = mode ? reelDecision(mode, account) : {};
+    if (mode && (mode !== reelPublishMode() || consent?.reelUsername !== account.username
+        || (account.androidVerifiedUsername && normalized(account.androidVerifiedUsername) !== normalized(account.username))
+        || consent.reelSlot !== (account.androidUserId ?? 0))) {
+      const reason = 'Reel approval, username or slot changed; review before publishing';
+      await this.finish(jobId, 'NEEDS_ATTENTION', 'REEL_MANUAL_REVIEW', reason, null, null);
+      return { status: 'NEEDS_ATTENTION', reason };
+    }
     let staged: { remote: string } | null = null;
     let targetIdentified = false;
     let composingReel = false;
+    let crossedBoundary = false;
     let failedSwitch: { target: string; previous: string } | undefined;
     try {
       await this.adapter.beginSession?.();
@@ -199,13 +212,17 @@ export class InstagramAndroidWorker {
       });
       await this.adapter.enterCaption(job.caption);
       await this.assertNoSecurityPrompt(jobId, 'caption');
-      await this.adapter.reachPublishBoundary();
-      // No verified, consent-free Reel publish button yet.
-      if (mediaKind === 'REEL') throw new InstagramReelReviewError(false);
+      const approvedReel = !preparationOnly && mode && mode === reelPublishMode() ? mode : undefined;
+      const surface = await this.adapter.reachPublishBoundary(approvedReel);
+      if (composingReel && (!approvedReel || !this.adapter.pressReelShare || postCountBefore === null
+          || (surface !== 'direct' && (surface !== 'audio' || approvedReel === 'direct_only')))) {
+        throw new InstagramReelReviewError(surface === 'audio');
+      }
       await this.assertNoSecurityPrompt(jobId, 'share-screen');
 
       // 5. Preparation-only stop: the post is built up to the final Share screen and nothing is
       //    published. Share is a separate, explicitly approved decision.
+      if (composingReel && approvedReel !== reelPublishMode()) throw new InstagramReelReviewError(surface === 'audio');
       if (preparationOnly || !this.publishApproved) {
         const prepared = await this.adapter.verifyPreparedState({ caption: job.caption });
         const preparedAt = new Date();
@@ -258,28 +275,42 @@ export class InstagramAndroidWorker {
       // One conditional SQL update arbitrates both duplicate delivery and distinct jobs for the same account.
       const crossed = await this.prisma.androidJob.updateMany({ where: {
         id: jobId, accountId: account.id, status: 'READY_TO_PUBLISH', publishBoundaryAt: null,
-        account: { androidJobs: { none: { publishBoundaryAt: { gte: wibDayStart(crossedAt) } } } },
+        ...(mode ? { result: { equals: reelData }, approvedAt: job.approvedAt, mediaSha256: job.mediaSha256, caption: job.caption,
+          device: { id: job.deviceId, kind: 'PHYSICAL', status: 'BUSY', leaseJobId: jobId,
+            leaseOwner: { not: null }, leaseExpiresAt: { gt: crossedAt } } } : {}),
+        account: { ...(mode ? { username: account.username, androidVerifiedUsername: detected, androidUserId: account.androidUserId,
+          homeDeviceId: job.deviceId, executionEngine: 'android', androidHealth: 'HEALTHY' } : {}),
+          androidJobs: { none: { publishBoundaryAt: { gte: wibDayStart(crossedAt) } } } },
       },
         data: { status: 'PUBLISHING', publishBoundaryAt: crossedAt } });
       if (!crossed.count) {
-        const reason = 'Daily limit reached during preparation; inspect the draft before continuing';
+        const reason = mode ? 'Reel lease, account, approval or daily limit changed; inspect draft'
+          : 'Daily limit reached during preparation; inspect the draft before continuing';
         await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'READY_TO_PUBLISH', publishBoundaryAt: null },
           data: { status: 'NEEDS_ATTENTION', reason, finishedAt: new Date() } });
         const current = await this.prisma.androidJob.findUnique({ where: { id: jobId } });
-        if (current && !current.publishBoundaryAt) return { status: 'NEEDS_ATTENTION', reason: current.reason || 'Job interrupted' };
+        if (current && !current.publishBoundaryAt) return { status: 'NEEDS_ATTENTION', reason: current.reason || 'Job interrupted',
+          ...(mode ? { deviceAttention: 'Periksa draf Reel sebelum melanjutkan.' } : {}) };
         return { status: 'AMBIGUOUS', reason: 'Another attempt crossed the publish boundary first; Share was not pressed again' };
       }
+      crossedBoundary = true;
       this.activity(account.workspaceId, account.id, jobId, 'publish', 'boundary-crossed', { publishBoundaryAt: crossedAt.toISOString() });
 
       let shareError: Error | null = null;
-      try { await this.adapter.pressShare(); } catch (error: any) { shareError = error; }
+      try {
+        if (approvedReel) await this.adapter.pressReelShare!(approvedReel);
+        else await this.adapter.pressShare();
+      } catch (error: any) { shareError = error; }
 
       // 7. Verify the result — the only source of SUCCESS.
       let verification: { published: boolean | null; detail?: string };
-      try { verification = await this.adapter.verifyPublished(crossedAt, { postCountBefore, caption: job.caption, username: detected }); }
-      catch (error: any) { verification = { published: null, detail: `verification failed: ${error.message}` }; }
+      try {
+        verification = mode && shareError ? { published: null, detail: 'Reel Share interrupted; check Instagram manually' }
+          : await this.adapter.verifyPublished(crossedAt, { postCountBefore, caption: job.caption, username: detected });
+      } catch (error: any) { verification = { published: null, detail: `verification failed: ${error.message}` }; }
       const evidence = await this.evidence(job, 'publish-result');
-      const result = { publishBoundaryAt: crossedAt.toISOString(), detectedUsername: detected, evidence, verification: verification.detail || null };
+      const result = { ...reelData, mediaKind, ...(mode ? { surface } : {}), postCountBefore,
+        publishBoundaryAt: crossedAt.toISOString(), detectedUsername: detected, evidence, verification: verification.detail || null };
 
       if (verification.published === true) {
         const reason = shareError ? `Share press reported an error but publication was confirmed: ${shareError.message}` : undefined;
@@ -299,12 +330,23 @@ export class InstagramAndroidWorker {
         return { status: 'FAILED', reason, result };
       }
       const reason = shareError
-        ? `Share was pressed but the result cannot be verified (${shareError.message}); operator review required`
+        ? `Share attempt interrupted; publication could not be verified (${shareError.message}); operator review required`
         : `Publication could not be verified (${verification.detail || 'unknown'}); operator review required`;
-      await this.finish(jobId, 'AMBIGUOUS', 'UNVERIFIED', reason, result, evidence);
-      this.activity(account.workspaceId, account.id, jobId, 'publish', 'ambiguous', { reason });
-      return { status: 'AMBIGUOUS', reason, result };
+      // An unconfirmed result after a clean Share gets automatic read-only re-checks; an interrupted
+      // Share leaves the phone in an unknown state and keeps it for a person.
+      const recheck = !shareError && postCountBefore !== null;
+      const pending = recheck ? { ...result, reconcile: firstReconcile() } : result;
+      await this.finish(jobId, 'AMBIGUOUS', 'UNVERIFIED', reason, pending, evidence);
+      this.activity(account.workspaceId, account.id, jobId, 'publish', 'ambiguous', { reason, recheck });
+      return { status: 'AMBIGUOUS', reason, result: pending,
+        ...(mode && !recheck ? { deviceAttention: 'Cek hasil Reel di Instagram. Jangan kirim ulang.' } : {}) };
     } catch (error: any) {
+      if (crossedBoundary) {
+        // A failed receipt write is not evidence that Share failed. Never issue a new attempt.
+        const reason = 'Publication receipt unavailable after the Share boundary; verify on Instagram before proceeding';
+        await this.finish(jobId, 'AMBIGUOUS', 'UNVERIFIED', reason, null, null);
+        return { status: 'AMBIGUOUS', reason, deviceAttention: 'Cek hasil di Instagram. Jangan kirim ulang.' };
+      }
       // Failure before the boundary is retryable per job semantics; it never reaches Share.
       if (error instanceof InstagramSecurityError && error.securityState === 'LOGIN_REQUIRED') {
         const evidence = await this.evidence(job, 'security-login_required');
@@ -333,7 +375,7 @@ export class InstagramAndroidWorker {
             leaseOwner: { not: null }, leaseExpiresAt: { gt: new Date() } };
           if (await this.prisma.androidDevice.count({ where: lease })) {
             const clear = await this.adapter.recoverSwitchLogout(recovery.target, recovery.previous).catch(() => false);
-            const result = { logoutRecovery: clear ? 'RESTORED' : 'REVIEW_REQUIRED', androidUserId: slot };
+            const result = { ...reelData, logoutRecovery: clear ? 'RESTORED' : 'REVIEW_REQUIRED', androidUserId: slot };
             await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'SKIPPED', publishBoundaryAt: null }, data: { result } });
             this.activity(account.workspaceId, account.id, jobId, 'logout-recovery', clear ? 'restored' : 'blocked', result);
             if (!clear) return { status: 'SKIPPED', reason: outcome.reason, result,
@@ -366,7 +408,7 @@ export class InstagramAndroidWorker {
           where: { id: jobId, status: 'RUNNING', publishBoundaryAt: null, device: lease },
         });
         const restored = !!ownsDraft && await this.adapter.discardBlockedReel!(account.username.replace(/^@/, '')).catch(() => false);
-        const result = { mediaKind, androidUserId: slot, draftDiscarded: restored, captionReadable: false };
+        const result = { ...reelData, mediaKind, androidUserId: slot, draftDiscarded: restored, captionReadable: false };
         await this.finish(jobId, 'NEEDS_ATTENTION', audio ? 'REEL_AUDIO_REVIEW' : 'REEL_MANUAL_REVIEW', reason, result, evidence);
         this.activity(account.workspaceId, account.id, jobId, 'prepare', 'reel-review', result);
         return { status: 'NEEDS_ATTENTION', reason, result, deviceAttention: restored ? undefined :
@@ -392,6 +434,67 @@ export class InstagramAndroidWorker {
       if (staged) await this.media.cleanup(this.serial, jobId, staged.remote).catch(() => undefined);
       await this.adapter.endSession?.().catch(() => undefined);
     }
+  }
+
+  /**
+   * Read-only re-check of an AMBIGUOUS publication (see PublishReconcile). Opens the account's profile
+   * and the newest post only: no media staging, no Create, no Share. Each attempt is claimed against
+   * the exact stored result first, so concurrent deliveries cannot run the same attempt twice.
+   */
+  async reconcile(jobId: string): Promise<InstagramJobOutcome> {
+    const job = await this.prisma.androidJob.findUnique({ where: { id: jobId }, include: { account: true } });
+    if (!job) throw new Error('Android job not found');
+    const result = (job.result ?? {}) as Record<string, unknown>;
+    const state = reconcileState(result);
+    if (job.status !== 'AMBIGUOUS' || !job.publishBoundaryAt || !state || state.done || state.attempts >= state.limit) {
+      return { status: job.status === 'COMPLETED' ? 'COMPLETED' : 'SKIPPED', reason: 'No publication re-check pending' };
+    }
+    if (Date.parse(state.dueAt) > Date.now()) return { status: 'SKIPPED', reason: 'Publication re-check not due yet' };
+    const now = new Date();
+    const attempt = state.attempts + 1;
+    const claimed = { ...state, attempts: attempt, lastAt: now.toISOString(), dueAt: nextReconcileDue(attempt, now) };
+    const claim = await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS', result: { equals: job.result as any } },
+      data: { result: { ...result, reconcile: claimed } as any } });
+    if (!claim.count) return { status: 'SKIPPED', reason: 'Publication re-check already claimed' };
+    const account = job.account;
+    const before = typeof result.postCountBefore === 'number' ? result.postCountBefore : null;
+    let verification: { published: boolean | null; detail?: string } = { published: null };
+    try {
+      if (before === null || !job.caption) throw new Error('no post count or caption recorded before Share');
+      await this.adapter.beginSession?.();
+      await this.adapter.ensureInstagramForeground();
+      await this.assertNoSecurityPrompt(jobId, 'reconcile');
+      const expected = (account.androidVerifiedUsername || account.username || '').replace(/^@/, '');
+      let detected = (await this.adapter.readActiveUsername())?.replace(/^@/, '') ?? null;
+      if (normalized(detected ?? '') !== normalized(expected) && this.adapter.switchAccount) {
+        if (await this.adapter.switchAccount(expected)) detected = (await this.adapter.readActiveUsername())?.replace(/^@/, '') ?? null;
+      }
+      if (!detected || normalized(detected) !== normalized(expected)) throw new Error(`active account is @${detected ?? '?'}, expected @${expected}`);
+      await this.assertNoSecurityPrompt(jobId, 'reconcile-profile');
+      verification = await this.adapter.verifyPublished(job.publishBoundaryAt, { postCountBefore: before, caption: job.caption,
+        username: detected, mediaKind: phoneMediaKind(job.mediaPath), windowMs: 30_000 });
+    } catch (error: any) {
+      verification = { published: null, detail: `re-check failed: ${error?.message || String(error)}` };
+    } finally {
+      await this.adapter.endSession?.().catch(() => undefined);
+    }
+    const detail = verification.detail || 'not confirmed';
+    if (verification.published === true) {
+      const confirmed = { ...claimed, done: true, confirmedAt: new Date().toISOString(), detail };
+      await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS' },
+        data: { status: 'COMPLETED', verificationResult: 'RECONCILED', reason: null, result: { ...result, reconcile: confirmed } as any } });
+      this.activity(account.workspaceId, account.id, jobId, 'reconcile', 'confirmed', { attempt, detail });
+      return { status: 'COMPLETED', reason: `Publication confirmed on re-check ${attempt}`, result: { ...result, reconcile: confirmed } };
+    }
+    const exhausted = attempt >= state.limit;
+    const missed = { ...claimed, detail };
+    const reason = exhausted
+      ? `Belum terkonfirmasi setelah ${attempt}x cek ulang (${detail}). Periksa Instagram manual; jangan kirim ulang.`
+      : `Cek ulang ${attempt}/${state.limit} belum terkonfirmasi (${detail}); dicek lagi otomatis.`;
+    await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'AMBIGUOUS' },
+      data: { reason: clamp(reason), result: { ...result, reconcile: missed } as any } });
+    this.activity(account.workspaceId, account.id, jobId, 'reconcile', exhausted ? 'exhausted' : 'pending', { attempt, detail });
+    return { status: 'AMBIGUOUS', reason, result: { ...result, reconcile: missed } };
   }
 
   private async assertNoSecurityPrompt(jobId: string, step: string) {

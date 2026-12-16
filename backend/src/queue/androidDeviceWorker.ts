@@ -3,6 +3,7 @@ import { PrismaClient } from '@prisma/client';
 import { getRockBaseMode } from '../middleware/runtimeMode';
 import { androidScheduler } from '../services/AndroidScheduler';
 import { androidMaxConcurrent } from '../services/AndroidDeviceService';
+import { reconcilePending, reconcileState } from '../services/instagram/PublishReconcile';
 import { logger } from '../services/logger';
 
 const connection = { host: process.env.REDIS_HOST || '127.0.0.1', port: parseInt(process.env.REDIS_PORT || '6379', 10) };
@@ -94,6 +95,16 @@ async function recoverDeliveries() {
     }
     if (pending.length < 100) break;
     after = pending[pending.length - 1].id;
+  }
+  // Ambiguous publications get read-only re-checks (never a second Share). Bounded to recent days.
+  const ambiguous = await prisma.androidJob.findMany({
+    where: { status: 'AMBIGUOUS', type: 'ANDROID_IMAGE_POST', publishBoundaryAt: { gte: new Date(Date.now() - 3 * 86_400_000) } },
+    take: 500, orderBy: { publishBoundaryAt: 'asc' }, select: { id: true, status: true, publishBoundaryAt: true, result: true },
+  });
+  for (const item of ambiguous) {
+    const state = reconcileState(item.result);
+    if (!state || known.has(item.id) || !reconcilePending(item.status, item.publishBoundaryAt, item.result)) continue;
+    await enqueueAndroidJob(item.id, Math.max(0, Date.parse(state.dueAt) - Date.now()));
   }
 }
 

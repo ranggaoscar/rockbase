@@ -13,6 +13,8 @@
  * behind an explicit publish approval.
  */
 
+import type { ReelPublish } from './ReelPublish';
+
 export type InstagramSecurityState = 'OK' | 'LOGIN_REQUIRED' | 'CHECKPOINT' | 'UNKNOWN';
 
 export interface InstagramPublishVerification {
@@ -47,6 +49,10 @@ export interface InstagramPublishExpectation {
   postCountBefore?: number | null;
   caption?: string;
   username?: string;
+  /** Which post type to look for. Defaults to what this adapter session staged. */
+  mediaKind?: 'PHOTO' | 'REEL';
+  /** How long to wait for the counter (default 150 s right after Share; a later re-check is shorter). */
+  windowMs?: number;
 }
 
 export interface InstagramUiAdapter {
@@ -68,7 +74,9 @@ export interface InstagramUiAdapter {
   selectStagedImage(remotePath: string): Promise<InstagramImageSelection>;
   enterCaption(caption: string): Promise<void>;
   /** Navigate until the final Share button is reachable — without pressing it. */
-  reachPublishBoundary(): Promise<void>;
+  reachPublishBoundary(mode?: ReelPublish): Promise<void | 'audio' | 'direct'>;
+  /** Separate from the photo button: revalidate the same approved Reel surface once. */
+  pressReelShare?(mode: ReelPublish): Promise<void>;
   /** Confirm the prepared screen: right screen, caption in place, one image, Share control visible. */
   verifyPreparedState(expected: { caption: string }): Promise<InstagramPreparedState>;
   /** Press Share. Callers enforce at-most-once via the persisted publish boundary. */
@@ -124,7 +132,7 @@ export class InstagramScreenExpectationError extends Error {
 export class InstagramReelReviewError extends InstagramScreenExpectationError {
   constructor(readonly audio = true) {
     super(audio ? 'Tinjau izin audio asli untuk Meta AI secara manual. Kedua pilihan langsung membagikan Reel. Belum diposting.'
-      : 'Reel perlu diperiksa manual. Publikasi otomatis Reel belum aktif.');
+      : 'Reel belum dibagikan. Periksa izin publikasi dan tampilan akhir di HP.');
     this.name = 'InstagramReelReviewError';
   }
 }
