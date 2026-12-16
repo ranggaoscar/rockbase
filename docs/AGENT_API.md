@@ -324,6 +324,7 @@ All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
 | GET | `/internal/hermes/phone-batches/:batchKey` | Plan + live status per account (`counts`, `plan[].status`, `reason`, `plannedStartWib`, `publishBoundaryAt`, `publishedAt`) and `rejected[]`. `publishedAt` reports the attempt time only on `COMPLETED`, not an Instagram timestamp. |
 | POST | `/internal/hermes/phone-batches/:batchKey/pause` | Durable: queued → `PAUSED`. In-flight preparation stops at a checkpoint, `NEEDS_ATTENTION` (`BATCH_PAUSED`). Inspect any draft. Cannot recall a Share whose boundary was already crossed. |
 | POST | `/internal/hermes/phone-batches/:batchKey/resume` | Only approved `PAUSED` rows without a boundary return to `QUEUED`. Existing deliveries or the periodic sweep pick them up. Check the returned counts. |
+| POST | `/internal/hermes/phone-media/prepare` | `{ media: "/uploads/<file>.mp4|mov|m4v|jpg|png" }` → 200 `{ media, sha256, mediaKind, changed, adjustments[], output }`. Makes a phone video Reel-ready (see *Phone videos* below) and returns the prepared `/uploads/reel-….mp4`. Idempotent. Optional: `/phone-posts` and the batch do the same automatically; calling it first lets you tell the admin what changed and keeps large batches fast. 400 when the video cannot be posted (e.g. longer than 90 s). |
 | POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg|mp4", idempotencyKey, pace?, reelPublish? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
 | GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `SKIPPED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, `PREPARATION_EXPIRED`, ...) with `notBefore`, `pace`, `batchId`. |
 | POST | `/internal/hermes/phone-posts/:id/reconcile` | Queue one more **read-only** profile check (counter, newest post, caption); never presses Share. Accepted for an `AMBIGUOUS` post whose Share boundary was crossed (confirmed → `COMPLETED` / `RECONCILED`) and for a Reel stopped before Share with `REEL_MANUAL_REVIEW` / `REEL_AUDIO_REVIEW` that a person finished by hand (confirmed → `COMPLETED` / `MANUAL_CONFIRMED`; needs `result.postCountBefore`). 202 with `job.reconcile` (`state`, `manual`, `attempts`, `nextAt`); 409 otherwise. |
@@ -346,9 +347,19 @@ photo, or Reel type, owner and full normalized caption for Reels; incomplete evi
 
 Content rules the phone enforces:
 
-- `media`: one PNG/JPEG (up to 20 MiB) or vertical MP4 (up to 100 MiB, 1–90 s, H.264
-  yuv420p, optional AAC) directly in `/uploads/`. Mixed batches are accepted. Install `ffprobe`
-  on PATH for MP4. `mediaKind` is inferred; the existing job type and idempotency keys are unchanged.
+- `media`: one PNG/JPEG (up to 20 MiB) or a phone video (MP4/MOV/M4V, 1–90 s, up to 2 GB)
+  directly in `/uploads/`. Mixed batches are accepted. Install `ffmpeg` and `ffprobe` on PATH.
+  **Phone videos:** copy the file as it comes from the camera or editor; RockBase prepares it for
+  the Reel profile before queueing — upright 1080x1920 (rotation flag applied), SDR BT.709 (HDR
+  tone-mapped), ≤ 30 fps, H.264 + AAC, MP4, and **all metadata removed (GPS location, device,
+  dates)**. Another aspect ratio (landscape, square, 4:5) keeps the whole picture with black bars;
+  nothing is cropped beyond 4 %, trimmed or added. A file already in that profile is used unchanged.
+  The prepared `/uploads/reel-<sha>.mp4` is what the job stores (`mediaSha256`); the response field
+  `mediaPrepared` (`{ from, media, adjustments }`; batch: per `index`) says what changed. Adjustment
+  codes: `rotated`, `hdr-to-sdr`, `resized`, `cropped`, `letterboxed`, `frame-rate`,
+  `video-reencoded`, `audio-aac`, `location-removed`, `metadata-removed`, `extra-streams-removed`,
+  `container-mp4`. Tell the admin about `letterboxed` (a vertical recording looks better). One video
+  is prepared at a time at low priority (about 5 s per 12 s clip on an office PC). `mediaKind` is inferred; the existing job type and idempotency keys are unchanged.
 - **Reels default to preparation only.** On a registered physical phone, automatic publication requires
   `ANDROID_PUBLISH_APPROVED=true` plus the same `ANDROID_REEL_PUBLISH_MODE` on API and worker.
   Check `GET /internal/hermes/phones` first. Set `reelPublish` to that exact mode **per authorized MP4**
