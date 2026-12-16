@@ -199,6 +199,30 @@ async function main() {
         assert.equal(deliveries.length, 5);
         console.log('PASS Reel opt-in: explicit matching mode, readback, no replay upgrades');
       } finally { process.env.ANDROID_PUBLISH_APPROVED = 'false'; delete process.env.ANDROID_REEL_PUBLISH_MODE; }
+      // A phone video as it comes off the camera: stored sideways, MOV, GPS tag. Prepared once.
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=gray:s=360x640:r=30:d=2', '-f', 'lavfi', '-i', 'sine=d=2',
+        '-vf', 'transpose=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.resolve('uploads', 'stored.mp4')]);
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-display_rotation', '90', '-i', path.resolve('uploads', 'stored.mp4'), '-c', 'copy',
+        '-metadata', 'location=+01.2345+101.2345/', '-f', 'mov', path.resolve('uploads', 'camera.mov')]);
+      const prepared = await request('/phone-media/prepare', { media: '/uploads/camera.mov' });
+      assert.deepEqual([prepared.changed, prepared.mediaKind, prepared.output.width, prepared.output.height], [true, 'REEL', 1080, 1920]);
+      assert.ok(prepared.adjustments.includes('rotated') && prepared.adjustments.includes('location-removed'), prepared.adjustments.join());
+      assert.match(prepared.media, /^\/uploads\/reel-[0-9a-f]{24}\.mp4$/);
+      assert.deepEqual(await request('/phone-media/prepare', { media: '/uploads/camera.mov' }), prepared, 'same answer every time');
+      const photo = await request('/phone-media/prepare', { media: '/uploads/qa.jpg' });
+      assert.deepEqual([photo.changed, photo.mediaKind, photo.media], [false, 'PHOTO', '/uploads/qa.jpg']);
+      for (const media of ['/uploads/../qa.jpg', '/uploads/missing.mov', 'C:/qa.mov', '/uploads/qa.webm']) await request('/phone-media/prepare', { media }, 400);
+      const fromCamera = { accountId: good.accountId, caption: 'Slab dari kamera', media: '/uploads/camera.mov', idempotencyKey: 'qa_camera_clip' };
+      const queued = await request('/phone-posts', fromCamera, 202);
+      assert.deepEqual(queued.mediaPrepared, { from: '/uploads/camera.mov', media: prepared.media, adjustments: prepared.adjustments });
+      const row = await db.androidJob.findUniqueOrThrow({ where: { id: queued.job.id } });
+      assert.deepEqual([path.basename(row.mediaPath!), row.mediaSha256], [prepared.media.slice('/uploads/'.length), prepared.sha256], 'the prepared copy is queued');
+      assert.equal((await request('/phone-posts', fromCamera)).reused, true, 'replay of the camera file matches the queued copy');
+      const direct = await request('/phone-posts', { ...fromCamera, media: prepared.media, idempotencyKey: 'qa_prepared_clip' }, 202);
+      assert.equal(direct.mediaPrepared, null);
+      assert.equal((await db.androidJob.findUniqueOrThrow({ where: { id: direct.job.id } })).mediaSha256, prepared.sha256);
+      assert.equal(deliveries.length, 7);
+      console.log('PASS phone video: prepare endpoint and automatic preparation queue the same Reel-ready copy; replay stable');
     }
   } finally { server.close(); await db.$disconnect(); }
 }

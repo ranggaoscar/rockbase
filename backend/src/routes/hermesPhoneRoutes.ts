@@ -7,6 +7,7 @@
  *   GET  /phones/:id/accounts        scan inventory (in RockBase / new / missing)
  *   POST /phones/:id/scan            start a read-only account scan (202; poll /accounts)
  *   POST /phones/:id/map             { usernames: [...] } | { all: true }
+ *   POST /phone-media/prepare        { media: "/uploads/<file>.mp4|mov" } — make a phone video Reel-ready (also automatic below)
  *   POST /phone-posts                { accountId, caption, media: "/uploads/<file>", idempotencyKey, pace? }
  *   GET  /phone-posts/:id            job status
  *   POST /phone-posts/batch          { batchKey, pace?, startAt?, shuffle?, allowPartial?, posts: [{ accountId, caption, media }] }
@@ -23,6 +24,8 @@ import { MANUAL_REVIEW_RESULTS, reconcileState, reconcileView } from '../service
 import { controlCampaign } from '../services/PhoneCampaignService';
 import { createHash } from 'crypto';
 import { inspectPhoneMedia, phoneMediaKind } from '../services/AndroidMediaService';
+import { prepareReelVideo, PreparedVideo, VIDEO_SOURCE } from '../services/PhoneVideoPrep';
+import { promises as fsp } from 'fs';
 import * as path from 'path';
 import { Router, Request, Response } from 'express';
 import { Prisma, PrismaClient } from '@prisma/client';
@@ -41,8 +44,8 @@ const mapping = new AccountMappingService(prisma);
 const physical = new PhysicalDeviceService(prisma);
 const uploadRoot = path.resolve(process.cwd(), 'uploads');
 
-router.use(['/phones', '/phone-posts', '/phone-batches'], authenticateHermesInternal);
-router.use(['/phones', '/phone-posts', '/phone-batches'], (_req, res, next) => {
+router.use(['/phones', '/phone-posts', '/phone-batches', '/phone-media'], authenticateHermesInternal);
+router.use(['/phones', '/phone-posts', '/phone-batches', '/phone-media'], (_req, res, next) => {
   if (getRockBaseMode() !== 'local' || process.platform !== 'win32') { res.status(501).json({ error: 'PHONES_LOCAL_ONLY', message: 'Phones are available in Windows Local Mode only' }); return; }
   next();
 });
@@ -110,16 +113,41 @@ router.post('/phones/:id/map', async (req: Request, res: Response) => {
   } catch (error) { err(res, error); }
 });
 
-/** Resolve "/uploads/<file>" to a real PNG/JPEG or MP4 inside the uploads directory, or throw. */
-async function resolveUpload(reference: unknown): Promise<{ file: string; sha256: string }> {
-  if (typeof reference !== 'string' || !/^\/uploads\/[A-Za-z0-9._-]+\.(png|jpe?g|mp4)$/i.test(reference)) {
-    throw new Error('media must be an "/uploads/<file>.png|jpg|mp4" reference (upload it first)');
+type MediaPrepared = { from: string; media: string; adjustments: PreparedVideo['adjustments'] };
+
+/**
+ * Resolve "/uploads/<file>" to a real PNG/JPEG or Reel-ready MP4 inside the uploads directory, or throw.
+ * Phone videos (MP4/MOV) are first prepared for the Reel profile (rotation, HDR, size, frame rate,
+ * audio, metadata); the prepared copy is what gets queued and checksummed.
+ */
+async function resolveUpload(reference: unknown): Promise<{ file: string; sha256: string; prepared?: MediaPrepared; video?: PreparedVideo }> {
+  if (typeof reference !== 'string' || !/^\/uploads\/[A-Za-z0-9._-]+\.(png|jpe?g|mp4|mov|m4v)$/i.test(reference)) {
+    throw new Error('media must be an "/uploads/<file>.png|jpg|mp4|mov" reference (upload it first)');
   }
   const file = path.resolve(uploadRoot, reference.slice('/uploads/'.length));
   if (path.dirname(file) !== uploadRoot) throw new Error('media must be inside uploads');
-  const { sha256 } = await inspectPhoneMedia(file);
-  return { file, sha256 };
+  if (!VIDEO_SOURCE.test(file)) {
+    const { sha256 } = await inspectPhoneMedia(file);
+    return { file, sha256 };
+  }
+  const real = await fsp.realpath(file).catch(() => { throw new Error('media file not found in uploads'); });
+  if (path.dirname(real) !== await fsp.realpath(uploadRoot)) throw new Error('Media must be a direct file in RockBase uploads');
+  const video = await prepareReelVideo(real);
+  const { sha256 } = await inspectPhoneMedia(video.file);
+  if (sha256 !== video.sha256) throw new Error('Prepared video changed while it was checked; try again');
+  return { file: video.file, sha256, video,
+    prepared: video.changed ? { from: reference, media: `/uploads/${path.basename(video.file)}`, adjustments: video.adjustments } : undefined };
 }
+
+// Make a phone video Reel-ready ahead of posting and see what changed. Idempotent: the same source
+// always returns the same prepared file and sha256. Posting the original reference does the same.
+router.post('/phone-media/prepare', async (req: Request, res: Response) => {
+  try {
+    const out = await resolveUpload(req.body?.media);
+    res.json({ media: `/uploads/${path.basename(out.file)}`, sha256: out.sha256, mediaKind: phoneMediaKind(out.file),
+      changed: Boolean(out.prepared), adjustments: out.prepared?.adjustments ?? [], output: out.video?.output ?? null });
+  } catch (error) { err(res, error, 400); }
+});
 
 /** The phone types captions with `input text`: printable ASCII, newlines allowed, ≤ 2200 chars. */
 function captionProblem(caption: unknown): string | null {
@@ -132,7 +160,7 @@ function captionProblem(caption: unknown): string | null {
   return null;
 }
 
-type PhoneReady = { reelPublish?: ReelPublish; skip?: 'SECURITY_LOGIN_REQUIRED' | 'ACCOUNT_MISSING'; account: Prisma.SocialAccountGetPayload<{ include: { homeDevice: true } }> & { homeDeviceId: string }; file: string; sha256: string };
+type PhoneReady = { reelPublish?: ReelPublish; skip?: 'SECURITY_LOGIN_REQUIRED' | 'ACCOUNT_MISSING'; account: Prisma.SocialAccountGetPayload<{ include: { homeDevice: true } }> & { homeDeviceId: string }; file: string; sha256: string; prepared?: MediaPrepared };
 
 /** Everything a phone post needs before it may be queued; returns [status, message] on refusal. */
 async function preparePhonePost(accountId: unknown, caption: unknown, media: unknown, reelPublish?: unknown): Promise<PhoneReady | [number, string]> {
@@ -151,14 +179,14 @@ async function preparePhonePost(accountId: unknown, caption: unknown, media: unk
   } }, select: { missingSince: true } });
   if (!skipLogin && !inventory) return [409, `No scan for @${account.username} on this phone and slot. Scan the phone and check the mapping.`];
   try {
-    const { file, sha256 } = await resolveUpload(media);
+    const { file, sha256, prepared } = await resolveUpload(media);
     if (reelPublish !== undefined) {
       if (!isReelPublish(reelPublish) || phoneMediaKind(file) !== 'REEL' || account.homeDevice.kind !== 'PHYSICAL') {
         return [400, 'reelPublish requires a physical phone, MP4 and direct_only, disable_meta_ai or allow_meta_ai'];
       }
       if (reelPublishMode() !== reelPublish) return [409, 'Reel publication is off or the requested audio policy differs from this PC'];
     }
-    return { account: account as PhoneReady['account'], file, sha256, reelPublish,
+    return { account: account as PhoneReady['account'], file, sha256, reelPublish, prepared,
       skip: skipLogin ? 'SECURITY_LOGIN_REQUIRED' : inventory?.missingSince ? 'ACCOUNT_MISSING' : undefined };
   } catch (error) { return [400, error instanceof Error ? error.message : String(error)]; }
 }
@@ -197,7 +225,7 @@ router.post('/phone-posts', async (req: Request, res: Response) => {
     const existing = await prisma.androidJob.findUnique({ where: { idempotencyKey: key } });
     if (existing) {
       if (existing.accountId !== accountId || existing.caption !== caption || existing.mediaSha256 !== sha256 || savedReelPublish(existing.result) !== (ready.reelPublish ?? null)) { res.status(409).json({ error: 'idempotencyKey already used for a different phone post' }); return; }
-      res.json({ job: phoneJob(existing), reused: true, publishApproved: publishApproved() }); return;
+      res.json({ job: phoneJob(existing), reused: true, publishApproved: publishApproved(), mediaPrepared: ready.prepared ?? null }); return;
     }
     let job;
     try {
@@ -211,13 +239,13 @@ router.post('/phone-posts', async (req: Request, res: Response) => {
         if (!dup || dup.accountId !== accountId || dup.caption !== caption || dup.mediaSha256 !== sha256 || savedReelPublish(dup.result) !== (ready.reelPublish ?? null)) {
           res.status(409).json({ error: 'idempotencyKey already used for a different phone post' }); return;
         }
-        res.json({ job: phoneJob(dup), reused: true, publishApproved: publishApproved() }); return;
+        res.json({ job: phoneJob(dup), reused: true, publishApproved: publishApproved(), mediaPrepared: ready.prepared ?? null }); return;
       }
       throw error;
     }
-    if (job.status === 'SKIPPED') { res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(), message: job.reason }); return; }
+    if (job.status === 'SKIPPED') { res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(), mediaPrepared: ready.prepared ?? null, message: job.reason }); return; }
     void (await import('../queue/androidDeviceWorker')).enqueueAndroidJob(job.id).catch((e) => console.error('Phone post enqueue failed:', e));
-    res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(),
+    res.status(202).json({ job: phoneJob(job), reused: false, publishApproved: publishApproved(), mediaPrepared: ready.prepared ?? null,
       message: ready.reelPublish ? optedNotice : phoneMediaKind(file) === 'REEL' ? reelNotice : publishApproved() ? 'Queued on the phone; it will publish once.' : 'Queued on the phone; it stops at the Share screen (publish approval is off).' });
   } catch (error) { err(res, error, 500); }
 });
@@ -251,6 +279,7 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
     // Validation is atomic unless the caller explicitly accepts partial admission.
     const errors: { index: number; accountId: string | null; error: string }[] = [];
     const ready: PhoneReady[] = [];
+    const mediaPrepared: ({ index: number; accountId: string } & MediaPrepared)[] = [];
     const seen = new Set<string>();
     for (const [index, post] of posts.entries()) {
       const out = await preparePhonePost(post?.accountId, post?.caption, post?.media, post?.reelPublish);
@@ -258,6 +287,7 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
       if (seen.has(out.account.id)) { errors.push({ index, accountId: out.account.id, error: 'the same account appears twice in this batch' }); continue; }
       seen.add(out.account.id);
       ready.push({ ...out, caption: post.caption } as PhoneReady & { caption: string });
+      if (out.prepared) mediaPrepared.push({ index, accountId: out.account.id, ...out.prepared });
     }
     if (errors.length && (body.allowPartial !== true || !ready.length)) { res.status(400).json({ error: 'Batch refused; nothing was queued', errors }); return; }
 
@@ -313,7 +343,7 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
     const { enqueueAndroidJob } = await import('../queue/androidDeviceWorker');
     const jobs = await prisma.androidJob.findMany({ where: { batchId, status: 'QUEUED' }, select: { id: true, notBefore: true } });
     for (const job of jobs) void enqueueAndroidJob(job.id, Math.max(0, (job.notBefore?.getTime() ?? 0) - Date.now())).catch((e) => console.error('Batch enqueue failed:', e));
-    res.status(202).json({ ...(await batchView(batchId)), reused: false, warnings,
+    res.status(202).json({ ...(await batchView(batchId)), reused: false, warnings, mediaPrepared,
       message: !jobs.length ? 'No posts queued; check the skipped accounts.' : hasReel ? (ready.some(item => !item.skip && item.reelPublish) ? optedNotice : reelNotice) : publishApproved() ? 'Queued; each phone publishes one account at a time.' : 'Queued; each post stops at the Share screen (publish approval is off).' });
   } catch (error) { err(res, error, 500); }
 });
