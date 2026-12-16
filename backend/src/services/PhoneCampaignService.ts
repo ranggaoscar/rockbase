@@ -1,5 +1,7 @@
 import { createHash } from 'crypto';
 import { PrismaClient } from '@prisma/client';
+import { reelPublishMode, savedReelPublish } from './instagram/ReelPublish';
+import { reconcileView } from './instagram/PublishReconcile';
 import { slotLabel } from './AccountScanService';
 import { phoneMediaKind } from './AndroidMediaService';
 
@@ -11,7 +13,7 @@ export function validCampaignKey(key: unknown): key is string {
 
 // A confirmation applies only to the exact paused set and publication mode shown to the operator.
 function revision(rows: { id: string; updatedAt: Date }[]) {
-  return createHash('sha256').update(JSON.stringify([process.env.ANDROID_PUBLISH_APPROVED === 'true',
+  return createHash('sha256').update(JSON.stringify([process.env.ANDROID_PUBLISH_APPROVED === 'true', reelPublishMode(),
     rows.map(j => `${j.id}:${j.updatedAt.toISOString()}`).sort()])).digest('hex');
 }
 
@@ -26,21 +28,21 @@ export async function campaignMonitor(db: PrismaClient, key?: string) {
   const [jobs, admission] = await db.$transaction([
     db.androidJob.findMany({ where: { batchId, type }, orderBy: [{ device: { name: 'asc' } }, { notBefore: 'asc' }, { id: 'asc' }],
       select: { id: true, updatedAt: true, status: true, approvedAt: true, publishBoundaryAt: true, verificationResult: true,
-        mediaPath: true, notBefore: true, reason: true, deviceId: true,
+        mediaPath: true, result: true, notBefore: true, reason: true, deviceId: true,
         device: { select: { name: true, status: true, enabled: true } },
         account: { select: { username: true, androidUserId: true, homeDeviceId: true, androidHealth: true } } } }),
     db.idempotencyRecord.findUnique({ where: { scope_key: { scope: 'android-phone-batch', key: batchId } }, select: { resultReference: true } }),
   ]);
   if (!jobs.length) return { batches, selected: null };
   const resumable = jobs.filter(j => j.status === 'PAUSED' && j.approvedAt && !j.publishBoundaryAt);
-  return { batches, selected: { key: target, publishApproved: process.env.ANDROID_PUBLISH_APPROVED === 'true',
+  return { batches, selected: { key: target, reelPublishMode: reelPublishMode(), publishApproved: process.env.ANDROID_PUBLISH_APPROVED === 'true',
     rejectedCount: Array.isArray(admission?.resultReference) ? admission.resultReference.length : 0,
     resumable: resumable.length, revision: revision(resumable),
     plan: jobs.map(j => ({ jobId: j.id, username: j.account.username, phone: j.device.name, phoneId: j.deviceId,
       phoneStatus: j.device.enabled ? j.device.status : 'DISABLED',
       slot: j.account.homeDeviceId === j.deviceId ? slotLabel(j.account.androidUserId ?? 0) : 'Pemetaan berubah',
       loginRequired: j.account.androidHealth === 'LOGIN_REQUIRED', status: j.status, verificationResult: j.verificationResult,
-      mediaKind: phoneMediaKind(j.mediaPath), notBefore: j.notBefore, crossed: Boolean(j.publishBoundaryAt),
+      mediaKind: phoneMediaKind(j.mediaPath), reelPublish: savedReelPublish(j.result), reconcile: reconcileView(j.status, j.result), notBefore: j.notBefore, crossed: Boolean(j.publishBoundaryAt),
       // Do not send raw exception text (may contain host paths) to the monitor.
       waiting: j.status === 'QUEUED' && Boolean(j.reason),
     })) } };

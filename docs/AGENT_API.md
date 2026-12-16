@@ -316,16 +316,17 @@ All phone endpoints answer `501 PHONES_LOCAL_ONLY` outside Windows Local Mode.
 | --- | --- | --- |
 | GET | `/internal/hermes/phones/usb` | Phones plugged in right now, registered or not, with app slots (`users[].instagramInstalled`) and a `next` hint (allow USB debugging / register / scan). |
 | POST | `/internal/hermes/phones/register` | `{ serial, name? }` → 201. First registration of a plugged-in phone; a phone that already carries a RockBase identity (registered on another PC) is adopted, not overwritten. `409` when already registered here. |
-| GET | `/internal/hermes/phones` | Phones, status, `busy`, accounts seen by the last scan, accounts mapped to each phone (`slot`: Utama / Dual app) and `publishApproved`. |
+| GET | `/internal/hermes/phones` | Phones, status, `busy`, accounts seen by the last scan, accounts mapped to each phone (`slot`: Utama / Dual app) and `publishApproved`. `reelPublishMode` is the configured Reel policy or `null`. |
 | GET | `/internal/hermes/phones/:id/accounts` | Scan inventory per app slot: `rockbase` match (engine/health) or new, `missing` when no longer seen. Includes live `scan` progress. |
 | POST | `/internal/hermes/phones/:id/scan` | Start a read-only account scan (202). Poll `/accounts` until `scan.state` is `done` or `failed`. Never switches the active account. A `failed` scan with `partial:true` preserves previous unseen entries. Read `scan.slots[].reason`; do not map all until a complete scan. |
 | POST | `/internal/hermes/phones/:id/map` | `{ "usernames": [...] }` or `{ "all": true }`. Existing accounts move to the phone (browser cookies kept), unknown ones are created. Each outcome is `mapped`, `created`, `already` or `skipped` with a reason. |
-| POST | `/internal/hermes/phone-posts/batch` | **Preferred.** `{ batchKey, pace?, startAt?, shuffle?, allowPartial?, posts: [{ accountId, caption, media }] }` → 202 with the plan (`mediaKind`: `PHOTO` or `REEL`, planned start per account, WIB). 1–50 items. Atomic by default. With `allowPartial:true` only valid rows queue; inspect `rejected[]` (zero-based index, accountId, error). If none qualify, HTTP 400. Same `batchKey` returns the existing batch. `warnings` flags identical captions/images across accounts. |
+| POST | `/internal/hermes/phone-posts/batch` | **Preferred.** `{ batchKey, pace?, startAt?, shuffle?, allowPartial?, posts: [{ accountId, caption, media, reelPublish? }] }` → 202 with the plan (`mediaKind`: `PHOTO` or `REEL`, planned start per account, WIB). 1–50 items. Atomic by default. With `allowPartial:true` only valid rows queue; inspect `rejected[]` (zero-based index, accountId, error). If none qualify, HTTP 400. Replay the identical request with the same `batchKey`; changing a Reel publishing request returns 409. `warnings` flags identical captions/images across accounts. |
 | GET | `/internal/hermes/phone-batches/:batchKey` | Plan + live status per account (`counts`, `plan[].status`, `reason`, `plannedStartWib`, `publishBoundaryAt`, `publishedAt`) and `rejected[]`. `publishedAt` reports the attempt time only on `COMPLETED`, not an Instagram timestamp. |
 | POST | `/internal/hermes/phone-batches/:batchKey/pause` | Durable: queued → `PAUSED`. In-flight preparation stops at a checkpoint, `NEEDS_ATTENTION` (`BATCH_PAUSED`). Inspect any draft. Cannot recall a Share whose boundary was already crossed. |
 | POST | `/internal/hermes/phone-batches/:batchKey/resume` | Only approved `PAUSED` rows without a boundary return to `QUEUED`. Existing deliveries or the periodic sweep pick them up. Check the returned counts. |
-| POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg|mp4", idempotencyKey, pace? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
+| POST | `/internal/hermes/phone-posts` | Single post: `{ accountId, caption, media: "/uploads/<file>.png|jpg|mp4", idempotencyKey, pace?, reelPublish? }` → 202. Paced like a batch of one (`pace: "none"` = immediately, operator tests only). |
 | GET | `/internal/hermes/phone-posts/:id` | Job status (`QUEUED`, `RUNNING`, `READY_FOR_REAL_POST`, `COMPLETED`, `SKIPPED`, `NEEDS_ATTENTION`, `AMBIGUOUS`, `PREPARATION_EXPIRED`, ...) with `notBefore`, `pace`, `batchId`. |
+| POST | `/internal/hermes/phone-posts/:id/reconcile` | Only for an `AMBIGUOUS` post whose Share boundary was crossed: queue one more **read-only** check of the profile (counter, newest post, caption). Never presses Share. 202 with `job.reconcile`; 409 for any other status. Use it for older ambiguous jobs or after the automatic checks ran out. |
 
 Pacing (`pace`, default `PHONE_POST_PACE` or `cepat`). A phone does one account at a time:
 
@@ -341,19 +342,32 @@ Paced jobs: 08:00–22:00 WIB (later posts roll to the next morning), minimum 4 
 publication attempts on one phone. An unavailable enabled phone waits for READY; inspect ATTENTION manually. Each session: open the account's app slot →
 switch to the account → read-only scroll of the home feed (cepat 1–2 min; no likes, follows or taps on
 content) → build the post → Share once → confirm (profile identity, counter +1 and caption prefix on the newest
-post; incomplete evidence stays ambiguous) → stay on the feed 20–45 s.
+photo, or Reel type, owner and full normalized caption for Reels; incomplete evidence stays ambiguous) → stay on the feed 20–45 s.
 
 Content rules the phone enforces:
 
 - `media`: one PNG/JPEG (up to 20 MiB) or vertical MP4 (up to 100 MiB, 1–90 s, H.264
   yuv420p, optional AAC) directly in `/uploads/`. Mixed batches are accepted. Install `ffprobe`
   on PATH for MP4. `mediaKind` is inferred; the existing job type and idempotency keys are unchanged.
-- **Reels are preparation-only**, including when photo publishing is approved. Tested layout:
-  Instagram 458 Indonesian, Redmi 1080×2400. An ambiguous video selection stops preparation.
-  The original-audio sheet has two publishing actions. Neither is selected. `NEEDS_ATTENTION`
-  with `REEL_AUDIO_REVIEW` is a manual decision, not a logout, retry or publication. On a verified
-  return to the same profile, `result.draftDiscarded` is true; the source file stays in uploads.
-  Otherwise check the phone before releasing it. Unknown screens are not permission to share.
+- **Reels default to preparation only.** On a registered physical phone, automatic publication requires
+  `ANDROID_PUBLISH_APPROVED=true` plus the same `ANDROID_REEL_PUBLISH_MODE` on API and worker.
+  Check `GET /internal/hermes/phones` first. Set `reelPublish` to that exact mode **per authorized MP4**
+  (single post or each batch item). Never infer permission from a photo job or from the server mode.
+  Old jobs and omitted options remain manual. Invalid types/photos: 400. Mode off or different: 409
+  on a single request; check `rejected[]` on partial batches. Never retry with a different key.
+- `direct_only` stops for audio review. `disable_meta_ai` selects “Nonaktifkan dan bagikan”;
+  `allow_meta_ai` selects “Bagikan” on the recognized Instagram 458 Indonesian original-audio sheet.
+  Both publish and decide whether others can use the account's original audio in Meta AI videos,
+  including future Reels. Obtain explicit approval for the account, content and decision. Without this
+  sheet, all three modes allow a recognized direct Share, leaving existing preferences unchanged.
+- `REEL_AUDIO_REVIEW` / `REEL_MANUAL_REVIEW`: inspect the phone; not success or a login error.
+  `result.draftDiscarded` indicates verified cleanup of an unshared draft. Unknown screens stop the flow.
+  After the Share boundary, `AMBIGUOUS` is never retried. When the Share itself completed but the result
+  could not be confirmed, RockBase re-checks read-only at about +10 min, +30 min and +2 h (08:00–22:00 WIB,
+  under the phone lease). A confirmed post becomes `COMPLETED` with `verificationResult: RECONCILED`;
+  `job.reconcile` / `plan[].reconcile` report `pending`, `confirmed` or `exhausted`. After `exhausted`, or
+  when Share was interrupted (no re-check, phone held for a person), check Instagram manually.
+  See [phone Reel setup and validation](PHONE_REEL_PUBLISH.md).
 - `caption`: printable ASCII and line breaks, up to 2200 characters. **No emoji or accented letters**
   (the phone types through ADB key events); such a caption is refused with 400 before anything queues.
 - Give every account its own caption and image variant; identical content across accounts on one day
@@ -366,7 +380,7 @@ The login filter reflects current account health, while a historical skip remain
 is earliest planned start (WIB), not publication time. The UI refreshes about every six seconds.
 `POST /api/android/devices/campaigns/:key/pause` requires JSON `{"confirm":"pause"}`. For `/resume`
 send `{"confirm":"resume","revision":"<selected.revision>"}`. A changed paused set or publish mode
-returns 409: read the current state and confirm again. Resume can release due approved photos;
+returns 409: read the current state and confirm again. Resume can release due approved photos and opted-in Reels;
 it does not grant approval, replay terminal work or start a stopped backend.
 
 Behaviour an agent can rely on:
@@ -413,7 +427,7 @@ Behaviour an agent can rely on:
 - Setup prompts: only a verified optional `Lain kali` is eligible. For the Redmi setup sheet missing
   from the hierarchy, verify two matching captures of the exact title and buttons; no coordinate
   fallback on another layout. Unrecognized overlays require review. Do not accept WhatsApp sharing.
-- Supported Instagram UI: Indonesian (Instagram 458) and English (447), light mode, screen on and
+- Photo UI: Indonesian (Instagram 458) and English (447). Reel UI: Indonesian 458, 1080×2400. Use light mode, screen on and
   unlocked while plugged in. [Screen Off otomatis](PHONE_SCREEN_OFF.md) can blank a compatible physical panel during an assigned job without sleeping Android.
   Unexpected Instagram UI ends `NEEDS_ATTENTION` with a screenshot; nothing is
   tapped blind. After an Instagram update, rehearse once without posting:

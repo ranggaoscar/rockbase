@@ -100,6 +100,151 @@ async function main() {
     assert.deepEqual(tr.taps.slice(5), [{ x: 540, y: 1904 }, { x: 77, y: 179 }]);
     assert(!await a.discardBlockedReel('arnoldkawat'));
     console.log('PASS Reel: unique video, privacy Back, caption, manual audio review and bounded discard');
+    // Recorded audio sheet; the no-sheet case is a simulated variant of the recorded details.
+    const direct = details.map(n => n.resourceId.endsWith('/share_button') ? { ...n, contentDesc: 'Bagikan' } : n);
+    const full = [...details, ...audio];
+    const make = async (initial: UiNode[]) => {
+      const phone = new Fake458Transport([], frame([{ ...PLACEHOLDER, y1: 1120, y2: 1150 }]));
+      phone.fileTimestampMinutes = tr.fileTimestampMinutes;
+      phone.dumpHierarchy = async () => gallery;
+      const adapter = new AdbInstagramUiAdapter('423e3dda', phone, 999, fakeClock());
+      await adapter.selectStagedImage(reel);
+      phone.dumpHierarchy = async () => initial;
+      return { phone, adapter };
+    };
+    // Recorded on the Redmi after the first live Reel (fixture.reel, 26 → 27). The grid and the
+    // detail name the owner by display name; the caption sits below the video and is truncated
+    // behind "selengkapnya" until expanded. The Reels-tab landing is the real post-Share screen.
+    const [ownProfile, postTop, postScrolled, postExpanded, reelsTab, feed] = await Promise.all(
+      ['own-profile-reel-u999', 'reel-post-top', 'reel-post-scrolled', 'reel-post-expanded', 'reels-tab-u999', 'feed-u0'].map(n => load(`${n}.xml`)));
+    // The recorded detail reads "16 menit yang lalu": its Share boundary was a little earlier.
+    const SHARED = () => new Date(Date.now() - 17 * 60_000);
+    const LIVE_CAPTION = 'Statuario Verde. Urat hijau gelap di atas dasar putih, cocok untuk dinding aksen dan meja.\n#marmer #statuarioverde #batualam #interiordesign #naturalstone';
+    const more = postScrolled.find(n => n.contentDesc === 'selengkapnya')!;
+    type Screen = 'reels' | 'feed' | 'profile' | 'top' | 'scrolled' | 'expanded';
+    const livePhone = async (start: Screen, edit: (s: Screen, nodes: UiNode[]) => UiNode[] = (_s, n) => n) => {
+      const { phone, adapter } = await make(ownProfile);
+      const log = { screen: start, tapsOnReels: 0, backsOnReels: 0, contentTaps: [] as string[] };
+      phone.pressBack = async () => {
+        phone.backs++;
+        if (log.screen === 'reels') { log.backsOnReels++; log.screen = 'feed'; }
+        else if (['top', 'scrolled', 'expanded'].includes(log.screen)) log.screen = 'profile';
+      };
+      phone.swipe = async (...args: number[]) => { phone.swipes.push(args); if (log.screen === 'top') log.screen = 'scrolled'; };
+      phone.tap = async (x: number, y: number) => {
+        phone.taps.push({ x, y });
+        if (log.screen === 'reels') log.tapsOnReels++;
+        else if (log.screen === 'feed' && x >= 864 && y >= 2138) log.screen = 'profile';
+        else if (log.screen === 'profile' && x < 356 && y >= 1714 && y < 2138) log.screen = 'top';
+        else if (log.screen === 'scrolled' && near({ x, y }, more.center)) log.screen = 'expanded';
+        else log.contentTaps.push(`${log.screen}@${x},${y}`);
+      };
+      const screens = { reels: reelsTab, feed, profile: ownProfile, top: postTop, scrolled: postScrolled, expanded: postExpanded };
+      phone.dumpHierarchy = async () => edit(log.screen, screens[log.screen]);
+      return { phone, adapter, log };
+    };
+    const retext = (from: RegExp, to: string) => (nodes: UiNode[]) =>
+      nodes.map(n => ({ ...n, text: n.text.replace(from, to), contentDesc: n.contentDesc.replace(from, to) }));
+    const scenarios: [string, boolean, (s: Screen, n: UiNode[]) => UiNode[]][] = [
+      ['match', true, (_s, n) => n],
+      ['photo tile', false, (s, n) => s === 'profile' ? retext(/Reel dari/g, 'Foto dari')(n) : n],
+      ['other owner', false, (s, n) => s === 'profile' ? n.map(x => x.contentDesc.includes('Kolom 1')
+        ? { ...x, contentDesc: x.contentDesc.replace('Fixture Reel Studio', 'Studio Lain') } : x) : n],
+      ['old post', false, (s, n) => s === 'top' ? retext(/16 menit yang lalu/g, '22 Juli')(n) : n],
+      ['other poster', false, (s, n) => s === 'top' ? retext(/^fixture.reel memposting/g, 'tamu memposting')(n) : n],
+      ['caption differs', false, (s, n) => s === 'expanded' ? retext(/dan meja\./g, 'dan lantai.')(n) : n],
+      ['caption stays truncated', false, (s, n) => s === 'expanded' ? postScrolled : n],
+      ['audio sheet still open', false, (s, n) => s === 'profile' ? [...n, ...audio] : n],
+    ];
+    for (const [name, ok, edit] of scenarios) {
+      const { phone, adapter, log } = await livePhone('profile', edit);
+      const verified = await adapter.verifyPublished(SHARED(), { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION });
+      assert.equal(verified.published, ok ? true : null, `${name}: ${verified.detail}`);
+      assert.deepEqual(log.contentTaps, [], `${name}: only the tile and "selengkapnya" are tapped`);
+      assert.ok(phone.taps.length <= 3, `${name}: ${JSON.stringify(phone.taps)}`);
+      if (['photo tile', 'other owner', 'audio sheet still open'].includes(name)) assert.equal(phone.taps.length, 0, name);
+      if (name !== 'match' && log.screen !== 'profile') assert.fail(`${name}: left on ${log.screen}`);
+    }
+    const tail = await livePhone('profile');
+    assert.equal((await tail.adapter.verifyPublished(SHARED(), { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION + ' x' })).published, null);
+    // A post that is older than the Share boundary (same owner, same caption) is never accepted.
+    const older = await livePhone('profile');
+    const early = await older.adapter.verifyPublished(new Date(), { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION });
+    assert.equal(early.published, null); assert.match(early.detail!, /posted after Share/);
+    // A later re-check (no Reel staged in this session) reads "N jam yang lalu" against the boundary.
+    const later = await livePhone('profile', (s, n) => s === 'top' ? retext(/16 menit yang lalu/g, '2 jam yang lalu')(n) : n);
+    (later.adapter as any).stagedReel = undefined;
+    const recheck = await later.adapter.verifyPublished(new Date(Date.now() - 125 * 60_000),
+      { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION, mediaKind: 'REEL', windowMs: 30_000 });
+    assert.equal(recheck.published, true, recheck.detail);
+    const tooOld = await livePhone('profile', (s, n) => s === 'top' ? retext(/16 menit yang lalu/g, '2 jam yang lalu')(n) : n);
+    assert.equal((await tooOld.adapter.verifyPublished(new Date(Date.now() - 60 * 60_000),
+      { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION, mediaKind: 'REEL' })).published, null);
+    console.log('PASS Reel verification (live dumps): display-name tile, recent own header, expanded full caption');
+    {
+      const { phone, adapter, log } = await livePhone('reels');
+      const verified = await adapter.verifyPublished(SHARED(), { postCountBefore: 26, username: 'fixture.reel', caption: LIVE_CAPTION });
+      assert.equal(verified.published, true, verified.detail);
+      assert.equal(log.tapsOnReels, 0, 'never taps the Reels video or its scrubber');
+      assert.equal(log.backsOnReels, 1, 'one Back leaves the Reels tab');
+      for (const read of ['readPostCount', 'readActiveUsername'] as const) {
+        log.screen = 'reels'; log.backsOnReels = 0; log.tapsOnReels = 0;
+        assert.ok(await adapter[read]());
+        assert.equal(log.tapsOnReels, 0); assert.equal(log.backsOnReels, 1);
+      }
+      log.screen = 'reels';
+      phone.pressBack = async () => { phone.backs++; };
+      await assert.rejects(adapter.readPostCount(), /Reels tab/);
+      assert.equal(log.tapsOnReels, 0);
+      console.log('PASS verification leaves the Reels tab with one Back, never taps the video');
+    }
+    process.env.ANDROID_PUBLISH_APPROVED = 'true';
+    try {
+      for (const mode of ['disable_meta_ai', 'allow_meta_ai', 'direct_only'] as const) {
+        process.env.ANDROID_REEL_PUBLISH_MODE = mode;
+        const { phone, adapter } = await make(mode === 'direct_only' ? direct : details);
+        const upsell = await load('share-whatsapp-upsell.xml');
+        const prior = mode === 'direct_only' ? 0 : 1;
+        phone.dumpHierarchy = async () => phone.taps.length > prior ? upsell : mode === 'direct_only' ? direct : phone.taps.length ? full : details;
+        const boundary = await adapter.reachPublishBoundary(mode);
+        assert.equal(boundary, prior ? 'audio' : 'direct');
+        assert.equal(phone.taps.length, prior);
+        assert.equal(await adapter.detectSecurityState(), 'OK');
+        await adapter.pressReelShare(mode);
+        const target = mode === 'direct_only' ? direct.find(n => n.contentDesc === 'Bagikan')!
+          : audio.find(n => n.contentDesc === (mode === 'allow_meta_ai' ? 'Bagikan' : 'Nonaktifkan dan bagikan'))!;
+        assert.deepEqual(phone.taps[prior], target.center);
+        assert.ok(near(phone.taps[prior + 1], { x: 540, y: 2108 }));
+        await assert.rejects(adapter.pressReelShare(mode));
+        assert.equal(phone.taps.length, prior + 2);
+      }
+      process.env.ANDROID_REEL_PUBLISH_MODE = 'disable_meta_ai';
+      const changed = await make(direct);
+      await changed.adapter.reachPublishBoundary('disable_meta_ai');
+      changed.phone.dumpHierarchy = async () => full;
+      await assert.rejects(changed.adapter.pressReelShare('disable_meta_ai'));
+      assert.equal(changed.phone.taps.length, 0);
+      for (const invalid of [[...direct, ...privacy], [...direct, ...direct], details.map(n => n.contentDesc === 'Selanjutnya' ? { ...n, contentDesc: 'Share now' } : n)]) {
+        const bad = await make(invalid);
+        await assert.rejects(bad.adapter.reachPublishBoundary('disable_meta_ai'));
+        assert.equal(bad.phone.taps.length, 0);
+      }
+      for (const [mode, sheet] of [['direct_only', full], ['disable_meta_ai', [...full, ...reuse]],
+        ['disable_meta_ai', full.map(n => n.text.includes('Meta AI') ? { ...n, text: 'New terms' } : n)]] as const) {
+        process.env.ANDROID_REEL_PUBLISH_MODE = mode;
+        const bad = await make(details);
+        bad.phone.dumpHierarchy = async () => bad.phone.taps.length ? [...sheet] : details;
+        await assert.rejects(bad.adapter.reachPublishBoundary(mode));
+        assert.equal(bad.phone.taps.length, 1, 'Next only');
+      }
+      const off = await make(direct);
+      await off.adapter.reachPublishBoundary('disable_meta_ai');
+      process.env.ANDROID_PUBLISH_APPROVED = 'false';
+      await assert.rejects(off.adapter.pressReelShare('disable_meta_ai'));
+      assert.equal(off.phone.taps.length, 0);
+      console.log('PASS Reel: both audio policies, direct Share, changed surface, approval off, one tap and WhatsApp decline');
+    } finally { delete process.env.ANDROID_REEL_PUBLISH_MODE; delete process.env.ANDROID_PUBLISH_APPROVED; }
+
   }
 
   const focus = 'mCurrentFocus=Window{abc u0 .}\n mFocusedApp=AppWindowToken{a ActivityRecord{4d14bf u0 com.instagram.android/com.instagram.mainactivity.InstagramMainActivity t1}}';

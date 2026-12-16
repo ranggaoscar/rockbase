@@ -173,6 +173,32 @@ async function main() {
       assert.equal((await request('/phone-posts/batch', mixed)).reused, true);
       assert.equal(deliveries.length, 3);
       console.log('PASS mixed: invalid MP4 rejected, photo skipped, Reel queued once');
+      const opted = { ...mixed.posts[1], idempotencyKey: 'qa_reel_single', reelPublish: 'disable_meta_ai' };
+      delete process.env.ANDROID_REEL_PUBLISH_MODE;
+      await request('/phone-posts', opted, 409);
+      process.env.ANDROID_REEL_PUBLISH_MODE = 'disable_meta_ai';
+      await request('/phone-posts', opted, 409);
+      process.env.ANDROID_PUBLISH_APPROVED = 'true'; // fake queue, never a worker
+      try {
+        await request('/phone-posts', { ...opted, reelPublish: 'allow_meta_ai' }, 409);
+        await request('/phone-posts', { ...opted, reelPublish: true }, 400);
+        await request('/phone-posts', { ...opted, media: '/uploads/qa.jpg' }, 400);
+        const single = await request('/phone-posts', opted, 202);
+        assert.equal((await request(`/phone-posts/${single.job.id}`)).job.reelPublish, opted.reelPublish);
+        assert.equal((await request('/phone-posts', opted)).reused, true);
+        await request('/phone-posts', { ...opted, reelPublish: undefined }, 409);
+        const allowed = { batchKey: 'scratch-reel-opt-in', posts: [opted] };
+        await request('/phone-posts/batch', { ...allowed, posts: [{ ...opted, reelPublish: 'oops' }] }, 400);
+        const plan = await request('/phone-posts/batch', allowed, 202);
+        assert.equal(plan.plan[0].reelPublish, opted.reelPublish);
+        assert.equal(plan.reelPublishMode, opted.reelPublish);
+        assert.equal((await request('/devices/campaigns?key=' + allowed.batchKey)).selected.plan[0].reelPublish, opted.reelPublish);
+        assert.equal((await request('/phone-posts/batch', allowed)).reused, true);
+        await request('/phone-posts/batch', { ...allowed, posts: [mixed.posts[1]] }, 409);
+        await request('/phone-posts/batch', { ...mixed, posts: [mixed.posts[0], opted] }, 409);
+        assert.equal(deliveries.length, 5);
+        console.log('PASS Reel opt-in: explicit matching mode, readback, no replay upgrades');
+      } finally { process.env.ANDROID_PUBLISH_APPROVED = 'false'; delete process.env.ANDROID_REEL_PUBLISH_MODE; }
     }
   } finally { server.close(); await db.$disconnect(); }
 }
