@@ -1,0 +1,230 @@
+[
+  {
+    "text": "",
+    "resourceId": "",
+    "contentDesc": "",
+    "className": "android.widget.FrameLayout",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1186
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "",
+    "contentDesc": "",
+    "className": "android.widget.FrameLayout",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1186
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "android:id/content",
+    "contentDesc": "",
+    "className": "android.widget.FrameLayout",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1186
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/dialog_container",
+    "contentDesc": "",
+    "className": "android.view.ViewGroup",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1186
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/scroll_view",
+    "contentDesc": "",
+    "className": "android.widget.ScrollView",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1366
+    },
+    "center": {
+      "x": 540,
+      "y": 1120
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/dialog_view_container",
+    "contentDesc": "",
+    "className": "android.widget.LinearLayout",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1366
+    },
+    "center": {
+      "x": 540,
+      "y": 1120
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/panorama_dialog_headline",
+    "contentDesc": "",
+    "className": "android.view.ViewGroup",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 873,
+      "x2": 897,
+      "y2": 1366
+    },
+    "center": {
+      "x": 540,
+      "y": 1120
+    }
+  },
+  {
+    "text": "Kesalahan",
+    "resourceId": "com.instagram.android:id/igds_headline_headline",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 270,
+      "y1": 961,
+      "x2": 809,
+      "y2": 1034
+    },
+    "center": {
+      "x": 540,
+      "y": 998
+    }
+  },
+  {
+    "text": "Anda telah keluar dari sample_account. Pemilik akun mungkin telah mengubah kata sandi tersebut.",
+    "resourceId": "com.instagram.android:id/igds_headline_body",
+    "contentDesc": "",
+    "className": "android.widget.TextView",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 270,
+      "y1": 1056,
+      "x2": 809,
+      "y2": 1234
+    },
+    "center": {
+      "x": 540,
+      "y": 1145
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/sticky_footer",
+    "contentDesc": "",
+    "className": "android.widget.LinearLayout",
+    "clickable": false,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 1366,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1433
+    }
+  },
+  {
+    "text": "",
+    "resourceId": "com.instagram.android:id/primary_button_row",
+    "contentDesc": "",
+    "className": "android.widget.FrameLayout",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 182,
+      "y1": 1367,
+      "x2": 897,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1433
+    }
+  },
+  {
+    "text": "Oke",
+    "resourceId": "com.instagram.android:id/primary_button",
+    "contentDesc": "",
+    "className": "android.widget.Button",
+    "clickable": true,
+    "enabled": true,
+    "selected": false,
+    "bounds": {
+      "x1": 237,
+      "y1": 1367,
+      "x2": 842,
+      "y2": 1499
+    },
+    "center": {
+      "x": 540,
+      "y": 1433
+    }
+  }
+]

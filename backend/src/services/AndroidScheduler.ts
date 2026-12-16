@@ -7,7 +7,7 @@ import { phoneScreenOff } from './PhoneScreenOff';
 import { logActivity } from './ActivityLogService';
 import { decidePacing, paceProfile, wibDayStart } from './PhonePostPacing';
 import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
-import { reconcilePending, reconcileState } from './instagram/PublishReconcile';
+import { heldForManualPost, MANUAL_REVIEW_RESULTS, reconcilePending, reconcileState } from './instagram/PublishReconcile';
 import { resolveActiveWindow } from '../config/pacing';
 import { InstagramAndroidWorker, InstagramJobOutcome } from './instagram/InstagramAndroidWorker';
 
@@ -429,11 +429,12 @@ export class AndroidScheduler {
   private async pacingGate(job: { id: string; accountId: string; deviceId: string; pace: string | null; notBefore: Date | null }) {
     const pace = paceProfile(job.pace);
     const now = new Date();
+    const manualToday = await this.manualPostsToday(job.accountId, job.id, now);
     if (!pace) {
       const used = await this.prisma.androidJob.count({ where: { accountId: job.accountId, publishBoundaryAt: { gte: wibDayStart(now) } } });
-      return used ? { action: 'skip' as const, reason: 'Daily limit reached: Share already attempted today (WIB)' } : { action: 'run' as const };
+      return used + manualToday ? { action: 'skip' as const, reason: 'Daily limit reached: Share already attempted today (WIB)' } : { action: 'run' as const };
     }
-    const [lastSession, lastPublish, accountPostsToday] = await Promise.all([
+    const [lastSession, lastPublish, sharesToday] = await Promise.all([
       // Sessions that really used the phone (started), from any account on it.
       this.prisma.androidJob.findFirst({ where: { deviceId: job.deviceId, type: 'ANDROID_IMAGE_POST', id: { not: job.id }, startedAt: { not: null }, finishedAt: { not: null } },
         orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } }),
@@ -441,7 +442,19 @@ export class AndroidScheduler {
       this.prisma.androidJob.count({ where: { accountId: job.accountId, publishBoundaryAt: { gte: wibDayStart(now) } } }),
     ]);
     return decidePacing({ now, jobId: job.id, pace, notBefore: job.notBefore, lastSessionEndAt: lastSession?.finishedAt ?? null,
-      lastPublishAt: lastPublish?.publishBoundaryAt ?? null, accountPostsToday });
+      lastPublishAt: lastPublish?.publishBoundaryAt ?? null, accountPostsToday: sharesToday + manualToday });
+  }
+
+  /**
+   * Reels of this account started today that a person may have published (draft kept) or did
+   * publish (MANUAL_CONFIRMED). They count like a Share, so the account never gets a second post.
+   */
+  private async manualPostsToday(accountId: string, jobId: string, now: Date): Promise<number> {
+    const rows = await this.prisma.androidJob.findMany({ where: { accountId, id: { not: jobId }, startedAt: { gte: wibDayStart(now) },
+      OR: [{ status: 'COMPLETED', verificationResult: 'MANUAL_CONFIRMED' },
+        { status: 'NEEDS_ATTENTION', verificationResult: { in: [...MANUAL_REVIEW_RESULTS] } }] },
+      select: { status: true, verificationResult: true, result: true } });
+    return rows.filter(heldForManualPost).length;
   }
 
   async sweepIdle() {

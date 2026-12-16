@@ -7,7 +7,7 @@ import { promisify } from 'util';
 import { androidRuntime } from '../AndroidRuntimeService';
 import {
   InstagramImageSelection, InstagramPreparedState, InstagramPublishNotApprovedError,
-  InstagramPublishExpectation, InstagramPublishVerification, InstagramReelReviewError, InstagramScreenExpectationError, InstagramSecurityError, InstagramSecurityState,
+  InstagramPublishExpectation, InstagramPublishVerification, InstagramAboutReelError, InstagramReelReviewError, InstagramScreenExpectationError, InstagramSecurityError, InstagramSecurityState,
   InstagramUiAdapter, InstagramUiNotInspectedError,
 } from './InstagramUiAdapter';
 import { isAdbSerial } from '../androidSerial';
@@ -154,6 +154,8 @@ export interface InstagramUiTransport {
   setAnimationScales?(values: string[]): Promise<void>;
   /** Minutes-since-epoch of a file's modification time on the device, or null when unreadable. */
   fileTimestampMinutes(remotePath: string): Promise<number | null>;
+  /** Optional: whether the soft keyboard is shown and the resource id (without package) of the view it serves. */
+  inputTarget?(): Promise<{ shown: boolean; view: string | null }>;
   screenshot(): Promise<Buffer>;
 }
 
@@ -187,6 +189,10 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   async ownsUntitledDialog(): Promise<boolean> {
     const focus = await this.run(['shell', 'dumpsys', 'window']);
     return ownsInstagramDialog(focus, this.userId);
+  }
+
+  async inputTarget(): Promise<{ shown: boolean; view: string | null }> {
+    return parseInputTarget(await this.run(['shell', 'dumpsys', 'input_method']).catch(() => ''));
   }
 
   async dumpHierarchy(): Promise<UiNode[]> {
@@ -243,7 +249,36 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
 
   async fileTimestampMinutes(remotePath: string): Promise<number | null> {
     const listing = await this.run(['shell', 'ls', '-l', remotePath]).catch(() => '');
-    return parseLsMinutes(listing);
+    const fileMinute = parseLsMinutes(listing);
+    if (!/\.mp4$/i.test(remotePath)) return fileMinute;
+    // Instagram reads MediaStore, not ls. Never select a neighbouring video by proximity.
+    const filename = /^\/sdcard\/Pictures\/RockBase\/([a-f0-9-]{36}\.mp4)$/.exec(remotePath)?.[1];
+    const size = /\s(\d+)\s+\d{4}-\d{2}-\d{2}\s/.exec(listing)?.[1];
+    if (!filename || !size || fileMinute === null) throw new InstagramScreenExpectationError('Missing or invalid staged Reel');
+    const query = (projection: string, where: string) => this.run(['shell',
+      `content query --uri content://media/external/video/media --projection ${projection} --where "${where}"`]);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt) await delay(650);
+      const raw = await query('_id:_data:date_added:date_modified:datetaken:_size', `_display_name='${filename}'`);
+      const rows = raw.split(/\r?\n/).filter(line => line.startsWith('Row:'));
+      if (!rows.length) continue;
+      if (rows.length !== 1) throw new InstagramScreenExpectationError('Duplicate staged Reel in MediaStore');
+      const row = rows[0];
+      const field = (key: string) => new RegExp(`(?: |^)${key}=([^,]+)`).exec(row)?.[1]?.trim();
+      const id = field('_id');
+      if (!id || !/^\d+$/.test(id) || field('_data') !== `/storage/emulated/0/Pictures/RockBase/${filename}`)
+        throw new InstagramScreenExpectationError('MediaStore Reel path mismatch');
+      const taken = Number(field('datetaken'));
+      if (field('_size') !== size || !Number.isSafeInteger(taken) || taken < 1e12) continue;
+      const start = Math.floor(taken / 60000) * 60;
+      const local = await this.run(['shell', `date -d @${start} "+%F %R"`]);
+      const minute = parseLsMinutes(local);
+      if (minute === null || Math.abs(minute - fileMinute) > 1) throw new InstagramScreenExpectationError('Stale MediaStore Reel timestamp');
+      const same = await query('_id', `date_added BETWEEN ${start} AND ${start+59} OR datetaken BETWEEN ${start*1000} AND ${start*1000+59999} OR date_modified BETWEEN ${start} AND ${start+59}`);
+      if (same.trim() !== `Row: 0 _id=${id}`) throw new InstagramScreenExpectationError('Ambiguous video selection in MediaStore');
+      return minute;
+    }
+    throw new InstagramScreenExpectationError('Reel not indexed with matching size and timestamp');
   }
 
   async screenshot(): Promise<Buffer> {
@@ -360,6 +395,30 @@ export function findPrimaryButton(screen: RawScreen, region: { x1: number; y1: n
 }
 
 /**
+ * `dumpsys input_method`: Instagram 458 draws the Reel caption field with Compose and keeps it out of
+ * the accessibility tree, but the input method still names the view it serves
+ * (observed: `mServedView=...IgAutoCompleteTextView{... app:id/caption_input_text_view ...}`).
+ */
+export function parseInputTarget(dump: string): { shown: boolean; view: string | null } {
+  const shown = /\bmInputShown=true\b/.test(dump);
+  const served = /mServedView=[^\n]*?\bapp:id\/([A-Za-z0-9_]+)/.exec(dump);
+  return { shown, view: served ? served[1] : null };
+}
+
+/** Darkest pixel (sum of RGB) inside a box: grey placeholder text vs black typed text. */
+function darkestSum(screen: RawScreen, box: { x1: number; x2: number; y1: number; y2: number }): number {
+  let min = 765;
+  for (let y = Math.max(0, box.y1); y < Math.min(screen.height, box.y2); y++) {
+    for (let x = Math.max(0, box.x1); x < Math.min(screen.width, box.x2); x++) {
+      const i = (y * screen.width + x) * 4;
+      const sum = screen.rgba[i] + screen.rgba[i + 1] + screen.rgba[i + 2];
+      if (sum < min) min = sum;
+    }
+  }
+  return min;
+}
+
+/**
  * First short horizontal band of "ink" (non-white pixels) in a column strip, skipping tall bands
  * (an image preview). On the 458 caption screen that band is the "Tambahkan keterangan…" placeholder.
  */
@@ -404,8 +463,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   private readonly clock: AdapterClock;
   private stagedReel?: string;
-  private reelTarget?: { mode: ReelPublish; kind: 'direct' | 'audio'; node: UiNode };
+  private reelTarget?: { mode: ReelPublish; kind: 'direct' | 'audio' | 'about'; node: UiNode };
   private audioReviewPending = false;
+  private aboutPending = false;
+  /** Set before the approved Reel Share tap: from then on the composer is never discarded. */
+  private reelShareTapped = false;
 
   constructor(private readonly serial: string, transport?: InstagramUiTransport, userId = 0, clock: AdapterClock = realClock) {
     if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial');
@@ -476,7 +538,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   /** IG 458 can still list a signed-out account, then show this alert in an untitled window.
-   * Never tap Oke or mark a different job's account as signed out. */
+   * Do not dismiss during detection. Only recover after the named skip has been recorded. */
   private signedOutUser(nodes: UiNode[]): string | null {
     const one = (id: string) => this.find(nodes, { resourceId: `${INSTAGRAM_PACKAGE}:id/${id}` });
     const headline = one('igds_headline_headline');
@@ -505,22 +567,62 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     const tr = this.transport;
     const username = target.toLowerCase();
     if (!/^[a-z0-9._]{1,30}$/.test(username) || !/^[a-z0-9._]{1,30}$/i.test(previous) || username === previous.toLowerCase()) return false;
-    const matches = (nodes: UiNode[]) => {
-      const labels = nodes.map(n => n.text.trim()).filter(Boolean);
-      return this.signedOutUser(nodes) === username && labels.length === 3 && labels.includes('Oke')
-        && nodes.every(n => !n.clickable || (n.text || n.contentDesc) === 'Oke')
-        && !nodes.some(n => n.className === 'android.widget.EditText' || (n.contentDesc && n.contentDesc !== 'Oke' && n.contentDesc !== n.text));
+    const classify = (nodes: UiNode[]) => {
+      if (this.signedOutUser(nodes) !== username || nodes.filter(n => n.text.trim()).length !== 3
+        || nodes.some(n => n.className === 'android.widget.EditText' || (n.contentDesc && n.contentDesc !== n.text))) return;
+      const primary = this.find(nodes, { resourceId: `${INSTAGRAM_PACKAGE}:id/primary_button` });
+      const ok = primary[0];
+      if (primary.length !== 1 || ok.text !== 'Oke' || !ok.clickable) return;
+      const body = nodes.find(n => n.resourceId === `${INSTAGRAM_PACKAGE}:id/igds_headline_body`);
+      if (!body) return;
+      // Redmi Dual App marks the heading and the wrapper around Oke as clickable.
+      // Accept only those exact passive nodes in the confirmed named logout dialog.
+      const title = nodes.find(n => n.resourceId === `${INSTAGRAM_PACKAGE}:id/igds_headline_headline`);
+      const rows = this.find(nodes, { resourceId: `${INSTAGRAM_PACKAGE}:id/primary_button_row` });
+      const row = rows[0];
+      if (rows.length > 1 || (row && (row.className !== 'android.widget.FrameLayout' || row.text || row.contentDesc
+          || row.bounds.x1 > ok.bounds.x1 || row.bounds.x2 < ok.bounds.x2
+          || row.bounds.y1 > ok.bounds.y1 || row.bounds.y2 < ok.bounds.y2
+          || row.bounds.y1 <= body.bounds.y2))) return;
+      if (title?.clickable && (!row || title.className !== 'android.widget.TextView' || title.bounds.y2 > body.bounds.y1)) return;
+      if (nodes.some(n => n.clickable && n !== ok && n !== body && n !== title && n !== row)) return;
+      if (!body.clickable) return 'back' as const;
+      if (ok.enabled && ok.bounds.x2 > ok.bounds.x1 && ok.bounds.y2 > ok.bounds.y1 && ok.center.y > body.center.y) return ok;
     };
     let nodes = await tr.dumpHierarchy();
-    if (matches(nodes)) {
-      if (!await this.ownsDialog()) return false;
-      await this.clock.sleep(300);
-      if (!matches(await tr.dumpHierarchy()) || !await this.ownsDialog()) return false;
-      await tr.pressBack();
-      await this.clock.sleep(1500);
-      nodes = await tr.dumpHierarchy();
-    }
-    return this.clearProfile(nodes, previous);
+    const first = classify(nodes);
+    if (!first) return this.clearProfile(nodes, previous);
+    if (!await this.ownsDialog()) return false;
+    await this.clock.sleep(300);
+    const second = classify(await tr.dumpHierarchy());
+    if (!second || !await this.ownsDialog()) return false;
+    if (first === 'back' && second === 'back') await tr.pressBack();
+    else if (first !== 'back' && second !== 'back' && first.center.x === second.center.x && first.center.y === second.center.y) {
+      await tr.tap(second.center.x, second.center.y);
+    } else return false;
+    await this.clock.sleep(1500);
+    nodes = await tr.dumpHierarchy();
+    if (await this.clearProfile(nodes, previous)) return true;
+    // A confirmed logout can return to Home. Only open the native Profile tab, never a feed item.
+    const homeTab = (list: UiNode[]) => {
+      // The inactive camera host exists even on the normal Home screen.
+      if (!this.isFeedScreen(list) || this.isProfileScreen(list)
+          || this.reelOverlay(list.filter(n => n.resourceId !== `${INSTAGRAM_PACKAGE}:id/bottom_sheet_camera_container`))
+          || list.some(n => n.className === 'android.widget.EditText' || /checkpoint|login|challenge|recycler_view_container_id/.test(n.resourceId))) return;
+      const feed = this.find(list, { resourceId: INSTAGRAM_ID.feedTab });
+      const tabs = this.find(list, { resourceId: INSTAGRAM_ID.profileTab });
+      const tab = tabs[0];
+      if (feed.length === 1 && feed[0].selected && tabs.length === 1 && tab.enabled && tab.clickable && !tab.selected
+          && /^(Profil|Profile)(,|$)/.test(tab.contentDesc) && tab.center.x > feed[0].center.x
+          && Math.abs(tab.center.y - feed[0].center.y) < 15) return tab;
+    };
+    const tab = homeTab(nodes);
+    if (!tab || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) return false;
+    const again = homeTab(await tr.dumpHierarchy());
+    if (!again || tab.center.x !== again.center.x || tab.center.y !== again.center.y || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) return false;
+    await tr.tap(again.center.x, again.center.y);
+    await this.clock.sleep(1500);
+    return this.clearProfile(await tr.dumpHierarchy(), previous);
   }
 
   /** Operator recheck only: never launch, switch, dismiss, or verify an account here. */
@@ -547,7 +649,49 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    * the standard UI-automation setting — and the previous values are restored afterwards.
    * PHONE_FREEZE_ANIMATIONS=false turns this off.
    */
+  private ratingAllowed = false;
+  private ratingHandled = false;
+
+  // Match only the Indonesian review prompt. Never rate the app, touch a login,
+  // or tap a generic negative button based on coordinates alone.
+  private ratingDecline(nodes: UiNode[]) {
+    const label = (n: UiNode) => (n.text || n.contentDesc || '').trim();
+    const named = (s: string) => nodes.filter(n => label(n) === s);
+    if (nodes.some(n => n.className?.endsWith('EditText') || /login|checkpoint|challenge|password|_nux_|permission|logout/.test(n.resourceId))) return;
+    if (!nodes.some(n => label(n).startsWith('Jika Anda senang menggunakan Instagram') && label(n).includes('memberinya peringkat'))) return;
+    const no = named('Tidak, terima kasih'), later = named('Ingatkan saya nanti'), rate = named('Beri peringkat Instagram');
+    if (no.length !== 1 || later.length !== 1 || !rate.length || rate.length > 2) return;
+    const target = no[0];
+    if (!target.enabled || target.bounds.y2 - target.bounds.y1 < 18 || target.bounds.x2 <= target.bounds.x1
+        || !rate.some(n => n.center.y < later[0].center.y) || later[0].bounds.y2 > target.bounds.y1
+        || Math.abs(later[0].center.x - target.center.x) > 60) return;
+    return target;
+  }
+
+  private async readWithRatingGuard(): Promise<UiNode[]> {
+    const tr = this.transport;
+    const nodes = await tr.dumpHierarchy();
+    if (!this.ratingAllowed || !nodes.some(n => (n.text || n.contentDesc) === 'Beri peringkat Instagram')) return nodes;
+    const first = this.ratingDecline(nodes);
+    if (!first || this.ratingHandled || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) {
+      throw new InstagramScreenExpectationError('Instagram rating prompt requires review');
+    }
+    await this.clock.sleep(300);
+    const next = this.ratingDecline(await tr.dumpHierarchy());
+    if (!next || next.center.x !== first.center.x || next.center.y !== first.center.y || next.resourceId !== first.resourceId
+        || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) throw new InstagramScreenExpectationError('Instagram rating prompt changed');
+    this.ratingHandled = true;
+    await tr.tap(next.center.x, next.center.y);
+    await this.clock.sleep(1100);
+    const after = await tr.dumpHierarchy();
+    if (await tr.focusedPackage() !== INSTAGRAM_PACKAGE || after.some(n => (n.text || n.contentDesc) === 'Beri peringkat Instagram')) {
+      throw new InstagramScreenExpectationError('Instagram rating prompt did not clear');
+    }
+    console.info('[RockBase] Instagram rating declined');
+    return after;
+  }
   async beginSession(): Promise<void> {
+    this.ratingAllowed = true; this.ratingHandled = false;
     if (process.env.PHONE_FREEZE_ANIMATIONS === 'false' || !this.transport.animationScales || !this.transport.setAnimationScales) return;
     const current = await this.transport.animationScales();
     if (current.length !== 3 || current.every((v) => v === '0' || v === '0.0')) return;
@@ -556,6 +700,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   async endSession(): Promise<void> {
+    this.ratingAllowed = false;
     if (!this.savedScales || !this.transport.setAnimationScales) return;
     const restore = this.savedScales;
     this.savedScales = null;
@@ -570,7 +715,10 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   async ensureInstagramForeground(): Promise<void> {
     await this.transport.launchInstagram();
     for (let attempt = 0; attempt < 6; attempt++) {
-      if (await this.transport.focusedPackage() === INSTAGRAM_PACKAGE) return;
+      if (await this.transport.focusedPackage() === INSTAGRAM_PACKAGE) {
+        await this.recoverStaleComposer();
+        return;
+      }
       await delay(1000);
     }
     throw new InstagramScreenExpectationError('Instagram did not come to the foreground; review the device screen');
@@ -682,6 +830,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   async selectStagedImage(remotePath: string): Promise<InstagramImageSelection> {
     this.stagedReel = undefined;
+    this.aboutPending = false;
+    this.reelShareTapped = false;
     this.reelTarget = undefined;
     this.audioReviewPending = false;
     const reel = /\.mp4$/i.test(remotePath);
@@ -828,7 +978,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   private reelClear(nodes: UiNode[]) {
-    return this.reelDetails(nodes) && !this.reelOverlay(nodes) && !nodes.some(n => n.contentDesc === 'Selesai');
+    return this.reelDetails(nodes) && !this.reelOverlay(nodes) && !nodes.some(n => n.contentDesc === 'Selesai' || (n.resourceId === `${INSTAGRAM_PACKAGE}:id/action_bar_button_text` && n.text === 'Oke'));
   }
 
   private audioChoice(nodes: UiNode[]) {
@@ -849,17 +999,85 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await this.clock.sleep(1500);
   }
 
+  /**
+   * Caption editor "done" control in the Reel action bar: "Oke" (action_bar_button_text) or the older
+   * "Selesai" (Redmi exposes it twice). Bound to the action bar itself, never to fixed coordinates.
+   */
   private reelDone(nodes: UiNode[]) {
+    if (!this.reelDetails(nodes) || this.reelOverlay(nodes)) return;
+    const { width, height } = this.screenSize(nodes);
+    const bar = this.reelNode(nodes, 'action_bar');
+    const inBar = (n: UiNode) => n.enabled && n.clickable && n.center.x > width * 0.6
+      && (bar ? n.center.y >= bar.bounds.y1 && n.center.y <= bar.bounds.y2 : n.center.y < height * 0.13);
+    const ok = this.find(nodes, { resourceId: `${INSTAGRAM_PACKAGE}:id/action_bar_button_text` }).filter(n => n.text === 'Oke' || n.contentDesc === 'Oke');
     const done = nodes.filter(n => n.contentDesc === 'Selesai');
-    // Two overlapping accessibility nodes for the same toolbar button on Redmi.
-    if (this.reelDetails(nodes) && !this.reelOverlay(nodes) && done.length > 0 && done.length <= 2
-        && done.every(n => n.enabled && n.clickable && n.center.x === 981 && n.center.y === 179)) return done[0];
+    if (ok.length === 1 && !done.length && inBar(ok[0])) return ok[0];
+    if (!ok.length && done.length > 0 && done.length <= 2 && done.every(n => inBar(n)
+        && n.center.x === done[0].center.x && n.center.y === done[0].center.y)) return done[0];
+  }
+
+  /**
+   * IG 458 draws the Reel caption field with Compose: it is not in the accessibility tree and its
+   * placeholder text differs between accounts, so it is located structurally. It sits below the media
+   * preview ("Pratinjau" or the "Edit sampul" cover) and above the first option row; its placeholder
+   * is the first painted text band there. Only a grey placeholder is accepted: a field that already
+   * holds (black) text, a missing anchor or an accessible node inside the field area means "unknown
+   * layout" and nothing is tapped. The tap is confirmed afterwards by the input method (see
+   * requireCaptionInput) before a single character is typed.
+   */
+  private reelCaptionTarget(nodes: UiNode[], screen: RawScreen): { x: number; y: number } | undefined {
+    const { width: w, height: h } = screen;
+    if (w < 600 || h < 1200 || !this.reelClear(nodes)) return;
+    const shown = (n: UiNode) => n.bounds.y2 > n.bounds.y1 && n.bounds.x2 > n.bounds.x1;
+    const previews = this.find(nodes, { contentDesc: 'Pratinjau' }).filter(shown);
+    const covers = nodes.filter(n => n.text === 'Edit sampul' && shown(n));
+    const rows = nodes.filter(n => shown(n) && ['Tandai orang', 'Tambahkan lokasi', 'Tambahkan Label AI'].includes(n.text));
+    let top: number;
+    let window: { y1: number; y2: number };
+    const inside = (c: UiNode, p: UiNode) => c.bounds.x1 >= p.bounds.x1 && c.bounds.x2 <= p.bounds.x2
+      && c.bounds.y1 >= p.bounds.y1 && c.bounds.y2 <= p.bounds.y2 + 4;
+    if (previews.length <= 1 && covers.length <= 1 && previews.length + covers.length >= 1
+        && (!previews.length || !covers.length || inside(covers[0], previews[0]))) {
+      // The cover chip ("Edit sampul") sits on the preview; together they are one media block.
+      top = Math.max(...[...previews, ...covers].map(n => n.bounds.y2));
+      window = { y1: top + 8, y2: top + Math.round(h * 0.12) };
+    } else if (!previews.length && !covers.length) {
+      // Preview not exposed (observed on one Redmi build): the field keeps its usual place below the
+      // 9:16 preview, so only the historical band window is searched.
+      top = Math.round(h * 0.425);
+      window = { y1: Math.round(h * 0.4375), y2: Math.round(h * 0.52) };
+    } else return;
+    const below = rows.filter(r => r.bounds.y1 > top).map(r => r.bounds.y1);
+    const bottom = below.length ? Math.min(...below) : 0;
+    if (!bottom || bottom - top < Math.round(h * 0.05)) return;
+    window.y2 = Math.min(window.y2, bottom - 4);
+    if (nodes.some(n => shown(n) && (n.text || n.contentDesc) && n.bounds.y1 < window.y2 && n.bounds.y2 > window.y1)) return;
+    const strip = { x1: Math.round(w * 0.04), x2: Math.round(w * 0.2) };
+    const band = findFirstTextBand(screen, { ...strip, ...window });
+    if (!band) return;
+    const ink = darkestSum(screen, { x1: strip.x1, x2: Math.round(w * 0.7), y1: band.y - Math.ceil(band.height / 2), y2: band.y + Math.ceil(band.height / 2) });
+    if (ink < 200 || ink > 600) return; // black = already filled, near-white = no placeholder
+    return { x: Math.round(w * 0.3), y: band.y };
+  }
+
+  /** The soft keyboard must be serving Instagram's caption view before anything is typed. */
+  private async requireCaptionInput(): Promise<void> {
+    if (!this.transport.inputTarget) return;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const input = await this.transport.inputTarget();
+      if (input.shown && input.view === 'caption_input_text_view') return;
+      await this.clock.sleep(600);
+    }
+    throw new InstagramScreenExpectationError('Reel caption field did not take the keyboard; nothing typed');
   }
 
   private async enterReelCaption(lines: string[]) {
-    const editor = await this.waitForScreen(n => this.reelEditor(n), 'Reel editor not recognized');
-    await this.reelTap(this.reelNode(editor, 'clips_right_action_button', 'Berikutnya'), 'Reel editor Next');
-    let nodes = await this.waitForScreen(n => this.reelDetails(n), 'Reel details not recognized');
+    // Some IG 458 accounts skip the editor. Never treat the details CTA as editor Next.
+    let nodes = await this.waitForScreen(n => this.reelEditor(n) || this.reelDetails(n), 'Reel editor not recognized');
+    if (!this.reelDetails(nodes)) {
+      await this.reelTap(this.reelNode(nodes, 'clips_right_action_button', 'Berikutnya'), 'Reel editor Next');
+      nodes = await this.waitForScreen(n => this.reelDetails(n), 'Reel details not recognized');
+    }
     const dismissed = new Set<string>();
     while (this.reelDetails(nodes) && this.reelOverlay(nodes) && !this.audioChoice(nodes)) {
       const download = this.reelNode(nodes, 'clips_download_privacy_nux_title')?.text === 'Orang lain sekarang dapat mengunduh dan membagikan reel Anda'
@@ -875,17 +1093,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       nodes = await this.dump();
     }
     if (!this.reelClear(nodes) || !this.transport.screenRaw) throw new InstagramScreenExpectationError('Reel details obscured');
-    const preview = this.requireOne(nodes, { contentDesc: 'Pratinjau' }, 'Reel preview');
-    const tag = this.requireOne(nodes, { text: 'Tandai orang' }, 'Reel tag row');
-    const screen = await this.transport.screenRaw();
-    const band = findFirstTextBand(screen, { x1: 44, x2: 216, y1: 1050, y2: 1250 });
-    if (screen.width !== 1080 || screen.height !== 2400 || Math.abs(preview.bounds.y2 - 1021) > 10
-        || tag.bounds.y1 < 1250 || !band || band.y < 1100 || band.y > 1180) {
-      throw new InstagramScreenExpectationError('Reel caption layout not recognized');
-    }
+    const target = this.reelCaptionTarget(nodes, await this.transport.screenRaw());
+    if (!target) throw new InstagramScreenExpectationError('Reel caption layout not recognized');
     await this.requireSlotFocus();
-    await this.transport.tap(324, band.y);
+    await this.transport.tap(target.x, target.y);
     await this.waitForScreen(n => !!this.reelDone(n), 'Reel caption editor did not open', 4);
+    await this.requireCaptionInput();
     await this.requireSlotFocus();
     await this.typeCaptionLines(lines);
     await this.reelTap(this.reelDone(await this.dump()), 'close Reel caption editor');
@@ -903,6 +1116,14 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
         return { kind: 'direct' as const, node };
       }
       return;
+    }
+    if (mode === 'allow_meta_ai' && !this.audioChoice(nodes)) {
+      // "Tentang Reels" offers no opt-out: its Bagikan publishes and leaves original audio usable by
+      // Meta AI. That is exactly what allow_meta_ai approves; every other mode stops before it.
+      const about = this.aboutSheet(nodes);
+      return about && visible(about.share) && !nodes.some(n => n !== about.share && n.clickable && n.bounds.y2 > n.bounds.y1
+        && /bagikan|share/i.test(n.contentDesc + n.text) && !n.resourceId.endsWith('/share_button'))
+        ? { kind: 'about' as const, node: about.share } : undefined;
     }
     if (mode === 'direct_only' || !this.audioChoice(nodes)) return;
     const yes = this.reelNode(nodes, 'clips_original_audio_nux_sheet_share_button', 'Bagikan');
@@ -926,6 +1147,10 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     }
     this.audioReviewPending = this.audioChoice(nodes);
     const target = mode && this.reelAction(nodes, mode);
+    if (!target && this.aboutCancel(nodes)) {
+      this.aboutPending = true;
+      throw new InstagramAboutReelError();
+    }
     if (!mode || !target) throw new InstagramReelReviewError(this.audioReviewPending);
     this.reelTarget = { mode, kind: target.kind, node: target.node };
     return target.kind;
@@ -942,33 +1167,156 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       throw new InstagramScreenExpectationError('Reel Share screen changed; no tap');
     }
     this.audioReviewPending = false;
+    this.reelShareTapped = true;
     await this.reelTap(current.node, 'approved Reel Share');
+    if (current.kind === 'about') {
+      // Accepting "Tentang Reels" can be followed by the original-audio sheet; under allow_meta_ai the
+      // same approval answers it ("Bagikan"). Anything else is left for verification to report.
+      await this.clock.sleep(1500);
+      const next = await this.transport.dumpHierarchy();
+      const follow = this.audioChoice(next) ? this.reelAction(next, mode) : undefined;
+      if (follow?.kind === 'audio') await this.reelTap(follow.node, 'approved original-audio choice');
+    }
     await this.declineCrossPostUpsell(await this.dump());
+  }
+
+  /** "Tentang Reels" (first Reel of a public account): no opt-out, Bagikan publishes, Batal cancels. */
+  private aboutSheet(nodes: UiNode[]) {
+    if (!this.reelDetails(nodes) || this.audioChoice(nodes)
+        || this.reelNode(nodes, 'clips_nux_sheet_title')?.text !== 'Tentang Reels'
+        || !this.reelNode(nodes, 'clips_nux_sheet_text2')?.text.includes('Meta AI')
+        || nodes.some(n => /dialog|action_sheet|igds_headline|upsell|checkpoint|login/.test(n.resourceId)
+          || (n.resourceId.includes('_nux_') && !n.resourceId.includes('/clips_nux_sheet_')))) return;
+    const share = this.reelNode(nodes, 'clips_nux_sheet_share_button', 'Bagikan');
+    const cancel = this.reelNode(nodes, 'clips_nux_sheet_cancel_button', 'Batal');
+    if (share?.clickable && share.enabled && cancel?.clickable && cancel.enabled && share.bounds.y2 <= cancel.bounds.y1
+        && cancel.bounds.y2 - cancel.bounds.y1 >= 40 && cancel.bounds.x2 > cancel.bounds.x1) return { share, cancel };
+  }
+
+  // Without allow_meta_ai this sheet is never a publish target: only its Batal is used.
+  private aboutCancel(nodes: UiNode[]) {
+    return this.aboutSheet(nodes)?.cancel;
+  }
+
+  async saveAboutReel(username: string): Promise<boolean> {
+    if (!this.stagedReel || !this.aboutPending || this.reelTarget) return false;
+    this.aboutPending = false;
+    const cancel = this.aboutCancel(await this.transport.dumpHierarchy());
+    if (!cancel) return false;
+    await this.reelTap(cancel, 'cancel About Reels');
+    const details = await this.transport.dumpHierarchy();
+    if (!this.reelClear(details)) return false;
+    const save = this.reelNode(details, 'save_draft_button', 'Simpan draf');
+    const next = this.reelNode(details, 'share_button', 'Selanjutnya');
+    if (!save || !next || save.bounds.x2 >= next.bounds.x1 || save.bounds.y2 - save.bounds.y1 < 40) return false;
+    await this.reelTap(save, 'save unshared Reel as draft');
+    await this.clock.sleep(1800);
+    let after = await this.transport.dumpHierarchy();
+    if (this.isGalleryScreen(after) && !this.reelOverlay(after)) {
+      await this.reelTap(this.reelNode(after, 'action_bar_cancel', 'Batal'), 'exit gallery after Save Draft');
+      after = await this.transport.dumpHierarchy();
+    }
+    return this.clearProfile(after, username);
+  }
+
+  /**
+   * "Simpan draf?" after leaving a Reel composer. Two renderings were recorded on IG 458: an action
+   * sheet (rows) and an igds alert (primary / secondary / cancel buttons). Same three choices.
+   */
+  private draftDialog(nodes: UiNode[]): { discard: UiNode; save: UiNode } | undefined {
+    const one = (id: string) => this.reelNode(nodes, id);
+    if (one('igds_alert_dialog_headline')?.text === 'Simpan draf?') {
+      const discard = one('igds_alert_dialog_primary_button');
+      const save = one('igds_alert_dialog_secondary_button');
+      const keep = one('igds_alert_dialog_cancel_button');
+      if (discard?.text === 'Mulai dari awal' && save?.text === 'Simpan draf' && keep?.text === 'Teruskan mengedit'
+          && !nodes.some(n => n.className?.endsWith('EditText') || /checkpoint|login|password/.test(n.resourceId))) return { discard, save };
+      return;
+    }
+    if (one('action_sheet_header_text_view')?.text === 'Simpan draf?') {
+      const rows = this.find(nodes, { resourceId: `${INSTAGRAM_PACKAGE}:id/action_sheet_row_text_view` });
+      if (rows.map(n => n.text).join('|') === 'Mulai dari awal|Simpan draf|Teruskan mengedit') return { discard: rows[0], save: rows[1] };
+    }
+  }
+
+  /** Any Reel composer surface this adapter knows how to leave (editor, details, sheets, picker). */
+  private reelComposerStep(nodes: UiNode[], keepDraft: boolean): { node?: UiNode; back?: true; label: string } | undefined {
+    const dialog = this.draftDialog(nodes);
+    if (dialog) return { node: keepDraft ? dialog.save : dialog.discard, label: keepDraft ? 'save the open Reel as draft' : 'discard this unshared Reel' };
+    const about = this.aboutCancel(nodes);
+    if (about) return { node: about, label: 'cancel About Reels' };
+    const done = this.reelDone(nodes);
+    if (done) return { node: done, label: 'close Reel caption editor' };
+    if (this.audioChoice(nodes)) return { back: true, label: 'close the original-audio sheet' };
+    if (this.reelClear(nodes)) {
+      const save = this.reelNode(nodes, 'save_draft_button', 'Simpan draf');
+      return keepDraft && save ? { node: save, label: 'save the open Reel as draft' } : { back: true, label: 'leave Reel details' };
+    }
+    const preview = this.reelNode(nodes, 'capture_interactive_drawable_container', 'Pratinjau reel diputar');
+    if (preview && !this.reelOverlay(nodes) && (this.reelNode(nodes, 'cancel_button', 'Batal') || this.reelEditor(nodes))) {
+      return { back: true, label: 'leave the Reel editor' };
+    }
+    if (this.isGalleryScreen(nodes) && !this.reelOverlay(nodes)) {
+      const cancel = this.reelNode(nodes, 'action_bar_cancel', 'Batal');
+      if (cancel) return { node: cancel, label: 'close the picker' };
+    }
+  }
+
+  /**
+   * Leave the Reel this session staged and never shared, discarding it, and return to the account's
+   * profile. Only known composer surfaces are touched; anything else stops (false) for a person.
+   * Never used once the approved Share was tapped.
+   */
+  async abandonUnsharedReel(username: string): Promise<boolean> {
+    if (!this.stagedReel || this.reelShareTapped) return false;
+    this.stagedReel = undefined;
+    this.reelTarget = undefined;
+    this.audioReviewPending = false;
+    this.aboutPending = false;
+    return this.leaveComposer(username, false);
+  }
+
+  private async leaveComposer(username: string | undefined, keepDraft: boolean): Promise<boolean> {
+    let previous = '';
+    for (let step = 0; step < 10; step++) {
+      if (await this.transport.focusedPackage() !== INSTAGRAM_PACKAGE) return false;
+      const nodes = await this.transport.dumpHierarchy();
+      if (username ? await this.clearProfile(nodes, username) : this.isProfileScreen(nodes) || this.isHomeScreen(nodes)) return true;
+      const next = this.reelComposerStep(nodes, keepDraft);
+      if (!next) return false;
+      // The same step on an unchanged screen means the action had no effect: stop, never repeat it.
+      const signature = `${next.label}|${nodes.map(n => `${n.resourceId}:${n.text}:${n.contentDesc}`).join(',')}`;
+      if (signature === previous) return false;
+      previous = signature;
+      if (next.back) await this.reelBack();
+      else { await this.reelTap(next.node, next.label); await this.clock.sleep(1500); }
+    }
+    return false;
+  }
+
+  /**
+   * Session start: Instagram can reopen inside a Reel composer left by an earlier, interrupted job
+   * (observed on the Redmi Dual App after a failed run: editor + "Simpan draf?"). Nothing in it
+   * belongs to this job, so it is kept as a draft (never discarded, never shared) and Instagram is
+   * brought back to its main screens. Returns true when something was left.
+   */
+  async recoverStaleComposer(): Promise<boolean> {
+    if (this.stagedReel) return false;
+    const nodes = await this.transport.dumpHierarchy();
+    if (!this.reelComposerStep(nodes, true)) return false;
+    if (!await this.leaveComposer(undefined, true)) {
+      throw new InstagramScreenExpectationError('Instagram is inside an unfinished Reel composer; review the phone');
+    }
+    console.info('[RockBase] unfinished Reel composer saved as draft');
+    return true;
   }
 
   async discardBlockedReel(username: string): Promise<boolean> {
     if (!this.stagedReel || !this.audioReviewPending) return false;
-    this.audioReviewPending = false;
-    if (!this.audioChoice(await this.transport.dumpHierarchy())) return false;
-    await this.reelBack();
-    if (!this.reelClear(await this.transport.dumpHierarchy())) return false;
-    await this.reelBack();
-    if (!this.reelEditor(await this.transport.dumpHierarchy())) return false;
-    await this.reelBack();
-    const sheet = await this.transport.dumpHierarchy();
-    const rows = this.find(sheet, { resourceId: `${INSTAGRAM_PACKAGE}:id/action_sheet_row_text_view` });
-    if (this.reelNode(sheet, 'action_sheet_header_text_view')?.text !== 'Simpan draf?'
-        || !this.reelNode(sheet, 'capture_interactive_drawable_container', 'Pratinjau reel diputar')
-        || rows.map(n => n.text).join('|') !== 'Mulai dari awal|Simpan draf|Teruskan mengedit') return false;
-    await this.reelTap(rows[0], 'discard this unshared Reel');
-    const gallery = await this.transport.dumpHierarchy();
-    if (!this.isGalleryScreen(gallery) || this.reelOverlay(gallery)
-        || !this.tiles(gallery).some(t => t.contentDesc === this.stagedReel)) return false;
-    await this.reelTap(this.reelNode(gallery, 'action_bar_cancel', 'Batal'), 'close Reel picker');
-    return this.clearProfile(await this.transport.dumpHierarchy(), username);
+    return this.abandonUnsharedReel(username);
   }
 
-  async reachPublishBoundary(mode?: ReelPublish): Promise<void | 'direct' | 'audio'> {
+  async reachPublishBoundary(mode?: ReelPublish): Promise<void | 'direct' | 'audio' | 'about'> {
     if (this.stagedReel) return this.reviewReel(mode);
     const nodes = await this.dismissInformationalSheet(await this.dump());
     if (!this.isCaptionScreen(nodes) || this.isCaptionEditing(nodes)) {
@@ -1419,7 +1767,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   private async dump(): Promise<UiNode[]> {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const nodes = await this.transport.dumpHierarchy();
+      const nodes = await this.readWithRatingGuard();
       const promo = nodes.some(n => /:id\/igds_(promo_dialog_headline|headline_secondary_action_text_button)$/.test(n.resourceId));
       const decline = promo ? setupDecline(nodes) : null;
       // The legitimate Create menu also dims the underlying profile (whose XML remains visible).

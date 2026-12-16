@@ -10,7 +10,8 @@ type Job = {
   jobId: string; username: string; phone: string; phoneId: string; phoneStatus: string; slot: string
   loginRequired: boolean; status: string; verificationResult: string | null; mediaKind: 'PHOTO' | 'REEL'
   notBefore: string | null; crossed: boolean; waiting: boolean
-  reconcile?: { state: 'pending' | 'exhausted' | 'confirmed'; attempts: number; limit: number; nextAt: string | null } | null
+  reconcile?: { state: 'pending' | 'exhausted' | 'confirmed'; manual?: boolean; attempts: number; limit: number; nextAt: string | null } | null
+  draft?: 'discarded' | 'saved' | null
 }
 type Campaign = {
   reelPublishMode?: ReelMode | null
@@ -57,15 +58,22 @@ function publishNotice(batch: Campaign, resume = false) {
   return `${note} Jika diminta, RockBase ${choice} penggunaan audio asli di Meta AI untuk Reel ini dan berikutnya di akun tersebut.`
 }
 function label(j: Job) {
-  if (j.status === 'COMPLETED') return j.verificationResult === 'RECONCILED' ? 'Selesai · terkonfirmasi saat cek ulang' : 'Selesai'
+  if (j.status === 'COMPLETED') {
+    if (j.verificationResult === 'MANUAL_CONFIRMED') return 'Selesai · diposting manual, terkonfirmasi'
+    return j.verificationResult === 'RECONCILED' ? 'Selesai · terkonfirmasi saat cek ulang' : 'Selesai'
+  }
   if (j.status === 'PUBLISHING') return 'Memeriksa hasil kirim'
   if (j.status === 'AMBIGUOUS' && j.reconcile?.state === 'pending') {
     return `Dicek ulang otomatis${j.reconcile.nextAt ? ` ${time.format(new Date(j.reconcile.nextAt))}` : ''} · jangan kirim ulang`
   }
   if (j.status === 'AMBIGUOUS' || j.crossed) return 'Cek hasil di Instagram · jangan kirim ulang'
   if (j.verificationResult === 'BATCH_PAUSED') return 'Jeda saat diproses · cek draft di HP'
-  if (j.verificationResult === 'REEL_AUDIO_REVIEW') return 'Cek audio Reel di HP'
-  if (j.verificationResult === 'REEL_MANUAL_REVIEW') return 'Tinjau Reel di HP'
+  if (j.verificationResult === 'REEL_AUDIO_REVIEW' || j.verificationResult === 'REEL_MANUAL_REVIEW') {
+    if (j.draft === 'discarded') return j.verificationResult === 'REEL_AUDIO_REVIEW' ? 'Butuh izin audio · HP sudah bersih' : 'Belum bisa disiapkan · HP sudah bersih'
+    const next = j.reconcile?.manual && j.reconcile.state === 'pending' && j.reconcile.nextAt ? ` · dicek ${time.format(new Date(j.reconcile.nextAt))}` : ''
+    if (j.draft === 'saved') return `Draf Reel di HP · selesaikan manual${next}`
+    return j.verificationResult === 'REEL_AUDIO_REVIEW' ? `Cek audio Reel di HP${next}` : `Tinjau Reel di HP${next}`
+  }
   if (j.status === 'READY_FOR_REAL_POST') return 'Draft siap · belum dibagikan'
   if (j.status === 'SKIPPED') {
     if (j.verificationResult === 'ACCOUNT_MISSING') return 'Dilewati · akun tidak terlihat saat scan'

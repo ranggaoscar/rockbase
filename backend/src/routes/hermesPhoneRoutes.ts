@@ -19,7 +19,7 @@
  * ANDROID_PUBLISH_APPROVED=true. Share is pressed at most once per job.
  */
 import { isReelPublish, reelDecision, ReelPublish, reelPublishMode, savedReelPublish } from '../services/instagram/ReelPublish';
-import { reconcileState, reconcileView } from '../services/instagram/PublishReconcile';
+import { MANUAL_REVIEW_RESULTS, reconcileState, reconcileView } from '../services/instagram/PublishReconcile';
 import { controlCampaign } from '../services/PhoneCampaignService';
 import { createHash } from 'crypto';
 import { inspectPhoneMedia, phoneMediaKind } from '../services/AndroidMediaService';
@@ -361,22 +361,29 @@ router.get('/phone-batches/:batchKey', async (req: Request, res: Response) => {
   } catch (error) { err(res, error, 500); }
 });
 
-// Ask for one more read-only check of an AMBIGUOUS publication (also for jobs from older builds).
-// It never presses Share again; a confirmed post becomes COMPLETED / RECONCILED.
+// Ask for one more read-only check (also for jobs from older builds). It never presses Share:
+// - AMBIGUOUS after RockBase's Share → COMPLETED / RECONCILED when confirmed;
+// - a Reel stopped before Share and finished by a person (REEL_MANUAL_REVIEW / REEL_AUDIO_REVIEW)
+//   → COMPLETED / MANUAL_CONFIRMED when the newest post matches.
 router.post('/phone-posts/:id/reconcile', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
     const job = await prisma.androidJob.findUnique({ where: { id } });
     if (!job) { res.status(404).json({ error: 'Phone post not found' }); return; }
-    if (job.type !== 'ANDROID_IMAGE_POST' || job.status !== 'AMBIGUOUS' || !job.publishBoundaryAt) {
-      res.status(409).json({ error: 'Only an AMBIGUOUS phone post whose Share boundary was crossed can be re-checked' }); return;
-    }
     const result = (job.result ?? {}) as Record<string, unknown>;
+    const manual = job.status === 'NEEDS_ATTENTION' && !job.publishBoundaryAt
+      && (MANUAL_REVIEW_RESULTS as readonly string[]).includes(job.verificationResult ?? '');
+    if (job.type !== 'ANDROID_IMAGE_POST' || !(manual || (job.status === 'AMBIGUOUS' && job.publishBoundaryAt))) {
+      res.status(409).json({ error: 'Only an AMBIGUOUS phone post or a Reel left for manual completion can be re-checked' }); return;
+    }
+    if (manual && (typeof result.postCountBefore !== 'number' || !job.caption)) {
+      res.status(409).json({ error: 'This Reel has no post count recorded before it stopped; check Instagram manually' }); return;
+    }
     const state = reconcileState(result);
     const now = new Date().toISOString();
-    const reconcile = !state ? { dueAt: now, attempts: 0, limit: 1 }
-      : { ...state, dueAt: now, limit: Math.max(state.limit, state.attempts + 1) };
-    const changed = await prisma.androidJob.updateMany({ where: { id, status: 'AMBIGUOUS', result: { equals: job.result as any } },
+    const reconcile = !state ? { dueAt: now, attempts: 0, limit: 1, ...(manual ? { manual: true } : {}) }
+      : { ...state, dueAt: now, done: false, limit: Math.max(state.limit, state.attempts + 1), ...(manual ? { manual: true } : {}) };
+    const changed = await prisma.androidJob.updateMany({ where: { id, status: job.status, result: { equals: job.result as any } },
       data: { result: { ...result, reconcile } as any } });
     if (!changed.count) { res.status(409).json({ error: 'Phone post changed; read it again' }); return; }
     const { enqueueAndroidJob } = await import('../queue/androidDeviceWorker');
