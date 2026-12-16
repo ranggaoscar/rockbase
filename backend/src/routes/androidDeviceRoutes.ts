@@ -96,14 +96,16 @@ router.post('/:id/accounts/map', async (req: AuthRequest, res: Response) => {
     const body = req.body || {};
     const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
     if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
-    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`, { move: body.move === true }) });
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`, { move: body.move === true,
+      ...(body.platform !== undefined ? { platform: String(body.platform) } : {}) }) });
   } catch (error) { failure(res, error); }
 });
 router.post('/:id/accounts/unmap', async (req: AuthRequest, res: Response) => {
   try {
     const usernames = Array.isArray(req.body?.usernames) ? req.body.usernames.slice(0, 200) : [];
     if (!usernames.length) { res.status(400).json({ error: 'usernames[] required' }); return; }
-    res.json({ outcomes: await mapping.unmap(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`) });
+    res.json({ outcomes: await mapping.unmap(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`,
+      req.body?.platform !== undefined ? { platform: String(req.body.platform) } : {}) });
   } catch (error) { failure(res, error); }
 });
 router.get('/mirror/status', (_req, res) => { res.json({ sessions: scrcpyMirror.status() }); });

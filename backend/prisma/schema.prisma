@@ -396,6 +396,8 @@ model AndroidAppAccount {
   id            String        @id @default(uuid())
   deviceId      String
   androidUserId Int
+  /// "Instagram" | "TikTok" (same spelling as SocialAccount.platform)
+  platform      String        @default("Instagram")
   username      String
   active        Boolean       @default(false)
   firstSeenAt   DateTime      @default(now())
@@ -403,6 +405,6 @@ model AndroidAppAccount {
   missingSince  DateTime?
   device        AndroidDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 
-  @@unique([deviceId, androidUserId, username])
+  @@unique([deviceId, androidUserId, platform, username])
   @@index([username])
 }

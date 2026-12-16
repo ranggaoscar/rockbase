@@ -20,6 +20,8 @@
     "test:android-physical": "ts-node --transpile-only src/scripts/android-physical-test.ts",
     "test:android-phone-watchdog": "ts-node --transpile-only src/scripts/android-phone-watchdog-test.ts",
     "test:android-account-scan": "ts-node --transpile-only src/scripts/android-account-scan-test.ts",
+    "test:android-tiktok-scan": "ts-node --transpile-only src/scripts/android-tiktok-scan-test.ts",
+    "test:phone-today-status": "ts-node --transpile-only src/scripts/phone-today-status-test.ts",
     "test:android-instagram-458": "ts-node --transpile-only src/scripts/android-instagram-458-test.ts",
     "test:android-phone-batch": "ts-node --transpile-only src/scripts/android-phone-batch-test.ts",
     "test:android-phone-recovery": "ts-node --transpile-only src/scripts/android-phone-recovery-test.ts",

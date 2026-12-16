@@ -56,14 +56,20 @@ const publishApproved = () => process.env.ANDROID_PUBLISH_APPROVED === 'true';
 router.get('/phones', async (_req: Request, res: Response) => {
   try {
     const devices = await prisma.androidDevice.findMany({ where: { kind: 'PHYSICAL' }, orderBy: { name: 'asc' },
-      include: { accounts: { select: { id: true, username: true, androidUserId: true, androidHealth: true, androidHealthReason: true } } } });
-    const counts = await prisma.androidAppAccount.groupBy({ by: ['deviceId'], where: { missingSince: null }, _count: { id: true } });
-    const seen = new Map(counts.map((c) => [c.deviceId, c._count.id]));
+      include: { accounts: { select: { id: true, platform: true, username: true, androidUserId: true, androidHealth: true, androidHealthReason: true } } } });
+    const counts = await prisma.androidAppAccount.groupBy({ by: ['deviceId', 'platform'], where: { missingSince: null }, _count: { id: true } });
+    const seen = new Map<string, number>();
+    const seenBy = new Map<string, Record<string, number>>();
+    for (const c of counts) {
+      seen.set(c.deviceId, (seen.get(c.deviceId) ?? 0) + c._count.id);
+      seenBy.set(c.deviceId, { ...(seenBy.get(c.deviceId) ?? { Instagram: 0, TikTok: 0 }), [c.platform]: c._count.id });
+    }
     res.json({
       phones: devices.map((d) => ({
         id: d.id, name: d.name, model: d.model, status: d.status, enabled: d.enabled,
         busy: Boolean(d.leaseOwner && d.leaseExpiresAt && d.leaseExpiresAt > new Date()),
         lastAccountScanAt: d.lastAccountScanAt, accountsSeen: seen.get(d.id) ?? 0,
+        accountsSeenByPlatform: seenBy.get(d.id) ?? { Instagram: 0, TikTok: 0 },
         mappedAccounts: d.accounts.map((a) => ({ ...a, slot: slotLabel(a.androidUserId ?? 0) })),
       })),
       publishApproved: publishApproved(), reelPublishMode: reelPublishMode(),
@@ -109,7 +115,8 @@ router.post('/phones/:id/map', async (req: Request, res: Response) => {
     const body = req.body || {};
     const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
     if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
-    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, 'hermes-agent', { move: body.move === true }) });
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, 'hermes-agent', { move: body.move === true,
+      ...(body.platform !== undefined ? { platform: String(body.platform) } : {}) }) });
   } catch (error) { err(res, error); }
 });
 
@@ -174,8 +181,8 @@ async function preparePhonePost(accountId: unknown, caption: unknown, media: unk
   const skipLogin = account.androidHealth === 'LOGIN_REQUIRED';
   if (!skipLogin && account.androidHealth !== 'HEALTHY') return [409, `Account needs attention on its phone: ${account.androidHealthReason || account.androidHealth}`];
   if (!skipLogin && !account.homeDevice.enabled) return [409, 'Home phone is disabled'];
-  const inventory = await prisma.androidAppAccount.findUnique({ where: { deviceId_androidUserId_username: {
-    deviceId: account.homeDeviceId, username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0,
+  const inventory = await prisma.androidAppAccount.findUnique({ where: { deviceId_androidUserId_platform_username: {
+    deviceId: account.homeDeviceId, username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0, platform: 'Instagram',
   } }, select: { missingSince: true } });
   if (!skipLogin && !inventory) return [409, `No scan for @${account.username} on this phone and slot. Scan the phone and check the mapping.`];
   try {

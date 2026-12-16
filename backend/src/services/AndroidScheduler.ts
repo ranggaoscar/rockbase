@@ -94,7 +94,7 @@ export class AndroidScheduler {
       return { status: 'SKIPPED', reason };
     }
     // A complete scan may have lost this exact profile since the job was queued.
-    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId,
+    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId, platform: 'Instagram',
       androidUserId: account.androidUserId ?? 0, username: account.username.toLowerCase(), missingSince: { not: null } } })) {
       const reason = `@${account.username} tidak terlihat saat scan. Periksa sesi di HP. Posting dilewati.`;
       await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED', publishBoundaryAt: null },

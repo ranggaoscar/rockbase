@@ -54,6 +54,8 @@ export function parseSwitcher(nodes: UiNode[]): { usernames: string[]; reachedEn
 }
 
 export interface SlotScanResult {
+  /** Absent on Instagram results produced before TikTok scanning existed. */
+  platform?: 'Instagram' | 'TikTok';
   userId: number;
   ok: boolean;
   activeUsername: string | null;
