@@ -3,6 +3,7 @@ import { promisify } from 'util';
 import { androidAdbPath } from '../AndroidIdentityService';
 import { androidRuntime } from '../AndroidRuntimeService';
 import { isAdbSerial } from '../androidSerial';
+import { swipeArgs, tapArgs } from '../androidTouch';
 import { AdbInstagramUiAdapter, setupDecline, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
 
 /**
@@ -103,8 +104,8 @@ export class AdbScanTransport implements ScanTransport {
     if (!this.adapter) throw new Error('Scan slot not selected');
     return this.adapter.dumpHierarchy();
   }
-  async tap(x: number, y: number) { await this.adb(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]); }
-  async swipeUp() { await this.adb(['shell', 'input', 'swipe', '540', '1900', '540', '1000', '600']); }
+  async tap(x: number, y: number) { await this.adb(['shell', ...tapArgs(x, y)]); }
+  async swipeUp() { await this.adb(['shell', ...swipeArgs(540, 1900, 540, 1000, 600)]); }
   async back() { await this.adb(['shell', 'input', 'keyevent', 'KEYCODE_BACK']); }
 }
 

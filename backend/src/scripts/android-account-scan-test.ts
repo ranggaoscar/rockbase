@@ -9,6 +9,7 @@ import * as path from 'path';
 import { parseUiXml, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { classifyScreen, parseSwitcher, InstagramAccountScanner, ScanTransport } from '../services/instagram/InstagramAccountScanner';
 import { instagramSystemAccounts, slotIssue } from '../services/AccountScanService';
+import { swipeArgs, tapArgs } from '../services/androidTouch';
 
 const fx = (name: string) => parseUiXml(readFileSync(path.join(__dirname, 'fixtures', 'instagram-458', `${name}.xml`), 'utf8'));
 
@@ -20,6 +21,11 @@ assert.strictEqual(classifyScreen(fx('promo-u999')), 'PROMO');
 assert.strictEqual(classifyScreen(fx('main-u999')), 'MAIN');
 for (const s of ['switcher-top-u0', 'switcher-end-u0', 'switcher-top-u999', 'switcher-end-u999']) assert.strictEqual(classifyScreen(fx(s)), 'SWITCHER', s);
 assert.strictEqual(classifyScreen(fx('meta-account-ready')), 'META_READY', 'live "Akun Meta Anda sudah siap" notice');
+
+// Touch: every gesture first pokes user activity (a dimmed phone drops the first touch), taps are a short press.
+assert.deepStrictEqual(tapArgs(100.4, 2264.6, () => 0.5), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';', 'input', 'swipe', '100', '2265', '100', '2265', '95']);
+for (const r of [0, 1]) { const ms = Number(tapArgs(1, 1, () => r).at(-1)); assert.ok(ms >= 70 && ms <= 120, 'press stays far below a long press'); }
+assert.deepStrictEqual(swipeArgs(540, 1900, 540, 1000, 600).slice(0, 4), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';']);
 
 // Android's own account records (dumpsys account): per user, unique Instagram ids, other types ignored.
 const dumpsys = [

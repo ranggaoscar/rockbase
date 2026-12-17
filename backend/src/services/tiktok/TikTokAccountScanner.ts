@@ -3,6 +3,7 @@ import { promisify } from 'util';
 import { androidAdbPath } from '../AndroidIdentityService';
 import { androidRuntime } from '../AndroidRuntimeService';
 import { isAdbSerial } from '../androidSerial';
+import { swipeArgs, tapArgs } from '../androidTouch';
 import { AdbInstagramUiAdapter, UiNode } from '../instagram/AdbInstagramUiAdapter';
 import type { SlotScanResult } from '../instagram/InstagramAccountScanner';
 
@@ -150,9 +151,9 @@ export class AdbTikTokScanTransport implements TikTokScanTransport {
     if (!this.adapter) throw new Error('Scan slot not selected');
     return this.adapter.dumpHierarchy();
   }
-  async tap(x: number, y: number) { await this.adb(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]); }
+  async tap(x: number, y: number) { await this.adb(['shell', ...tapArgs(x, y)]); }
   async swipe(x: number, fromY: number, toY: number) {
-    await this.adb(['shell', 'input', 'swipe', String(Math.round(x)), String(Math.round(fromY)), String(Math.round(x)), String(Math.round(toY)), '600']);
+    await this.adb(['shell', ...swipeArgs(x, fromY, x, toY, 600)]);
   }
   async back() { await this.adb(['shell', 'input', 'keyevent', 'KEYCODE_BACK']); }
   async screenSize() {

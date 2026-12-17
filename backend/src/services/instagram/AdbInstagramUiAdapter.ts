@@ -12,6 +12,7 @@ import {
 } from './InstagramUiAdapter';
 import { isAdbSerial } from '../androidSerial';
 import { IG_TEXT, isOneOf, parsePostCount, parseTileCreatedAt, tileSelected, toMinutes } from './instagramLocale';
+import { swipeArgs, tapArgs } from '../androidTouch';
 
 export { parseTileCreatedAt } from './instagramLocale';
 
@@ -220,7 +221,7 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   }
 
   async tap(x: number, y: number): Promise<void> {
-    await this.run(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]);
+    await this.run(['shell', ...tapArgs(x, y)]);
   }
 
   async sendText(value: string): Promise<void> {
@@ -244,7 +245,7 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   }
 
   async swipe(x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void> {
-    await this.run(['shell', 'input', 'swipe', ...[x1, y1, x2, y2, durationMs].map((v) => String(Math.round(v)))]);
+    await this.run(['shell', ...swipeArgs(x1, y1, x2, y2, durationMs)]);
   }
 
   async fileTimestampMinutes(remotePath: string): Promise<number | null> {
@@ -494,11 +495,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (!title) throw new InstagramScreenExpectationError('Profile username title not found');
     if ((title.text || '').trim().toLowerCase() === target) return true;
     await this.requireSlotFocus();
-    await this.tapNode(title, 'open account switcher');
+    const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
+    await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }, 'open account switcher', (n) => classifyScreen(n) === 'SWITCHER',
+      (n) => this.isProfileScreen(n), 'Account switcher did not open');
     for (let page = 0; page < 12; page++) {
       await delay(1200);
       const sheet = await this.dump();
-      const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
       if (classifyScreen(sheet) !== 'SWITCHER') throw new InstagramScreenExpectationError('Account switcher did not open');
       await this.requireSlotFocus();
       const lists = sheet.filter(n => n.resourceId.endsWith('recycler_view_container_id')
@@ -787,7 +789,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       if (onReels(nodes)) throw new InstagramScreenExpectationError('Instagram stayed on the Reels tab; review the phone');
       await this.requireSlotFocus();
     }
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
+    await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'open own profile', (n) => this.isProfileScreen(n),
+      (n) => this.find(n, { resourceId: INSTAGRAM_ID.profileTab }).length === 1 && !this.isProfileScreen(n), 'own profile did not open');
   }
 
   private async requireSlotFocus(): Promise<void> {
@@ -811,11 +814,9 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       }
     }
     await this.requireSlotFocus();
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.createEntry }, 'profile Create control'), 'open the creation sheet');
-    const sheet = await this.waitForScreen(
-      (n) => this.find(n, { contentDesc: IG_TEXT.createNewPost }).length === 1,
-      'the creation sheet did not open',
-    );
+    // A tooltip anchored on Create ("Butuh inspirasi...", live on IG 458) can also swallow the first tap.
+    const sheet = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.createEntry }, 'open the creation sheet',
+      (n) => this.find(n, { contentDesc: IG_TEXT.createNewPost }).length === 1, (n) => this.isProfileScreen(n), 'the creation sheet did not open');
     // Strictly the single-image post row: never a reel / story / live / edit entry.
     await this.tapNode(this.requireOne(sheet, { contentDesc: IG_TEXT.createNewPost }, '"Create new post" row'), 'choose "Create new post"');
     await this.waitForScreen((n) => this.isGalleryScreen(n), 'the gallery picker did not open');
@@ -905,8 +906,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       return this.enterReelCaption(lines);
     }
     if (/video/i.test(selected[0].contentDesc)) throw new InstagramScreenExpectationError('Unexpected video in photo picker');
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.galleryNext, text: IG_TEXT.next }, 'gallery Next'), 'picker Next');
-    nodes = await this.waitForScreen((n) => this.isEditorScreen(n), 'the post editor did not open');
+    // Retried only while the picker still shows exactly this one selected image (the tap did nothing).
+    const chosen = selected[0].contentDesc;
+    nodes = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.galleryNext, text: IG_TEXT.next }, 'picker Next', (n) => this.isEditorScreen(n),
+      (n) => this.isGalleryScreen(n) && this.tiles(n).filter((t) => tileSelected(t.contentDesc)).map((t) => t.contentDesc).join('|') === chosen,
+      'the post editor did not open');
     if (this.find(nodes, { resourceId: INSTAGRAM_ID.editorNext }).length === 1) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.editorNext }, 'editor Next'), 'editor Next');
     } else {
@@ -1477,8 +1481,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (!this.transport.swipe) throw new InstagramScreenExpectationError('feed browsing needs a swipe-capable transport');
     let nodes = await this.dump();
     if (!this.isFeedScreen(nodes)) {
-      await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.feedTab }, 'Home tab'), 'open the home feed');
-      nodes = await this.waitForScreen((n) => this.isFeedScreen(n), 'the home feed did not open');
+      nodes = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.feedTab }, 'open the home feed', (n) => this.isFeedScreen(n),
+        (n) => this.isHomeScreen(n) && !this.isFeedScreen(n), 'the home feed did not open');
     }
     const { width: w, height: h } = this.screenSize(nodes);
     const started = this.clock.now();
@@ -1787,6 +1791,37 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.clock.sleep(1200);
     }
     throw new InstagramScreenExpectationError('Unconfirmed Instagram overlay; review the phone');
+  }
+
+  /**
+   * Tap a navigation control and wait for the screen it leads to. Some phones (Redmi 12 / Android 15)
+   * drop touches at random (measured: the same injected tap on Instagram's tab bar worked about half
+   * the time); a dropped touch leaves the screen exactly where it was. Only then — still on `source`,
+   * and the same control still in the same place — is it tapped again, at most 3 taps in total.
+   * Use this only for controls that are harmless to press twice (tabs, Create, the profile title);
+   * never for account rows, tiles, Next or Share.
+   */
+  private async tapAndArrive(
+    nodes: UiNode[], query: NodeQuery,
+    label: string, arrived: (nodes: UiNode[]) => boolean | Promise<boolean>, source: (nodes: UiNode[]) => boolean, failure: string,
+  ): Promise<UiNode[]> {
+    const node = this.requireOne(nodes, query, label);
+    const b = node.bounds;
+    let target = node;
+    for (let tap = 1; ; tap++) {
+      await this.tapNode(target, tap === 1 ? label : `${label} (retry ${tap - 1})`);
+      try { return await this.waitForScreen(arrived, failure, tap === 3 ? 10 : 3); } catch (error) {
+        if (!(error instanceof InstagramScreenExpectationError) || tap === 3) throw error;
+      }
+      const now = await this.dump();
+      if (await arrived(now)) return now;
+      const same = this.find(now, query);
+      if (!source(now) || same.length !== 1 || same[0].bounds.x1 !== b.x1 || same[0].bounds.y1 !== b.y1 || same[0].bounds.x2 !== b.x2 || same[0].bounds.y2 !== b.y2) {
+        throw new InstagramScreenExpectationError(failure);
+      }
+      await this.requireSlotFocus();
+      target = same[0];
+    }
   }
 
   private async waitForScreen(
