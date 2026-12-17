@@ -175,18 +175,22 @@ async function preparePhonePost(accountId: unknown, caption: unknown, media: unk
   const captionIssue = captionProblem(caption);
   if (captionIssue) return [400, captionIssue];
   const account = await prisma.socialAccount.findUnique({ where: { id: accountId }, include: { homeDevice: true } });
-  if (!account || account.platform !== 'Instagram' || account.executionEngine !== 'android' || !account.homeDeviceId || !account.homeDevice) {
+  if (!account || !['Instagram', 'TikTok'].includes(account.platform) || account.executionEngine !== 'android' || !account.homeDeviceId || !account.homeDevice) {
     return [409, 'Account is not mapped to a phone; scan the phone and map it first'];
   }
   const skipLogin = account.androidHealth === 'LOGIN_REQUIRED';
   if (!skipLogin && account.androidHealth !== 'HEALTHY') return [409, `Account needs attention on its phone: ${account.androidHealthReason || account.androidHealth}`];
   if (!skipLogin && !account.homeDevice.enabled) return [409, 'Home phone is disabled'];
   const inventory = await prisma.androidAppAccount.findUnique({ where: { deviceId_androidUserId_platform_username: {
-    deviceId: account.homeDeviceId, username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0, platform: 'Instagram',
+    deviceId: account.homeDeviceId, username: account.username.toLowerCase(), androidUserId: account.androidUserId ?? 0, platform: account.platform,
   } }, select: { missingSince: true } });
   if (!skipLogin && !inventory) return [409, `No scan for @${account.username} on this phone and slot. Scan the phone and check the mapping.`];
   try {
     const { file, sha256, prepared } = await resolveUpload(media);
+    // TikTok on the phone: photo posts only (video posting is not built yet).
+    if (account.platform === 'TikTok' && (phoneMediaKind(file) !== 'PHOTO' || reelPublish !== undefined)) {
+      return [400, 'TikTok phone posts support one photo (JPG/PNG) for now; video is not supported yet'];
+    }
     if (reelPublish !== undefined) {
       if (!isReelPublish(reelPublish) || phoneMediaKind(file) !== 'REEL' || account.homeDevice.kind !== 'PHYSICAL') {
         return [400, 'reelPublish requires a physical phone, MP4 and direct_only, disable_meta_ai or allow_meta_ai'];

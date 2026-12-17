@@ -10,6 +10,7 @@ import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 import { heldForManualPost, MANUAL_REVIEW_RESULTS, reconcilePending, reconcileState } from './instagram/PublishReconcile';
 import { resolveActiveWindow } from '../config/pacing';
 import { InstagramAndroidWorker, InstagramJobOutcome } from './instagram/InstagramAndroidWorker';
+import { TikTokPostAdapter } from './tiktok/TikTokPostAdapter';
 
 export const androidIdleGraceMinutes = () => {
   const value = Number(process.env.ANDROID_IDLE_GRACE_MINUTES ?? 30);
@@ -22,7 +23,7 @@ export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FA
   retryAt?: Date };
 
 export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; reconcile?(jobId: string): Promise<InstagramJobOutcome>; }
-export type InstagramRunnerFactory = (serial: string, androidUserId?: number) => InstagramRunner;
+export type InstagramRunnerFactory = (serial: string, androidUserId?: number, platform?: string) => InstagramRunner;
 
 /**
  * Read-only confirmation that a prepared Share screen still exists on the device. Implementations
@@ -41,7 +42,9 @@ export class AndroidScheduler {
   private readonly preparedStates: AndroidPreparedStateService;
   constructor(private readonly prisma: PrismaClient, private readonly devices: DeviceController = androidDevices,
     private readonly runtime: Runtime = androidRuntime, leases?: AndroidDeviceLeaseService,
-    private readonly instagramFactory: InstagramRunnerFactory = (serial, androidUserId = 0) => new InstagramAndroidWorker(prisma, new AdbInstagramUiAdapter(serial, undefined, androidUserId), serial),
+    // One worker (identity, single Share boundary, daily limit, verification) for both apps; only the UI adapter differs.
+    private readonly instagramFactory: InstagramRunnerFactory = (serial, androidUserId = 0, platform = 'Instagram') => new InstagramAndroidWorker(prisma,
+      platform === 'TikTok' ? TikTokPostAdapter.forDevice(serial, androidUserId) : new AdbInstagramUiAdapter(serial, undefined, androidUserId), serial),
     preparedStates?: AndroidPreparedStateService,
     // Optional DI: pass null to disable on-device validation (e.g. hermetic tests).
     private readonly preparedValidatorFactory: PreparedValidatorFactory | null = (serial) => new AdbInstagramUiAdapter(serial)) {
@@ -94,7 +97,7 @@ export class AndroidScheduler {
       return { status: 'SKIPPED', reason };
     }
     // A complete scan may have lost this exact profile since the job was queued.
-    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId, platform: 'Instagram',
+    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId, platform: account.platform,
       androidUserId: account.androidUserId ?? 0, username: account.username.toLowerCase(), missingSince: { not: null } } })) {
       const reason = `@${account.username} tidak terlihat saat scan. Periksa sesi di HP. Posting dilewati.`;
       await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED', publishBoundaryAt: null },
@@ -201,7 +204,7 @@ export class AndroidScheduler {
         }
         // The Instagram worker owns its statuses (READY_TO_PUBLISH / PUBLISHING / final) and the
         // Share boundary; the scheduler only guarantees exclusive lease + a claimed BUSY device.
-        const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0).run(jobId);
+        const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0, account.platform).run(jobId);
         if (phonePost && outcome.deviceAttention) {
           await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, leaseJobId: jobId, status: 'BUSY' },
             data: { status: 'ATTENTION', lastError: outcome.deviceAttention } });
@@ -286,7 +289,7 @@ export class AndroidScheduler {
           restoreScreen = await phoneScreenOff.start(serial);
         } catch (e: any) { return later(10, `Screen Off: ${e.message}`); }
       }
-      const runner = this.instagramFactory(serial, job.account.androidUserId ?? 0);
+      const runner = this.instagramFactory(serial, job.account.androidUserId ?? 0, job.account.platform);
       if (!runner.reconcile) return { status: 'SKIPPED', reason: 'This runner cannot re-check publications' };
       const outcome = await runner.reconcile(jobId);
       this.activity(jobId, job.account.workspaceId, job.account.id, 'reconcile', outcome.status.toLowerCase(), { reason: outcome.reason ?? null });

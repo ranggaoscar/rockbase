@@ -8,12 +8,15 @@
  * Usage: ts-node --transpile-only src/scripts/android-phone-post-probe.ts <serial> <image.png|jpg>
  *          [--user 0|999] [--warmup-ms 30000] [--caption "text"] [--expect username] [--switch username]
  *
+ * --app tiktok rehearses the TikTok photo post (same steps, TikTok adapter).
+ *
  * --switch makes that account active through the production account switcher first and switches
  * back to the original account at the end, so the phone is left as it was found.
  */
 import { randomUUID } from 'crypto';
 import { androidMedia } from '../services/AndroidMediaService';
 import { AdbInstagramUiAdapter } from '../services/instagram/AdbInstagramUiAdapter';
+import { TikTokPostAdapter } from '../services/tiktok/TikTokPostAdapter';
 
 const arg = (name: string, fallback: string) => {
   const i = process.argv.indexOf(name);
@@ -30,7 +33,8 @@ async function main() {
   const switchTo = arg('--switch', '').replace(/^@/, '').toLowerCase();
   let original: string | null = null;
   const jobId = randomUUID(); // staging requires a job-shaped id; the image must sit in backend/uploads
-  const adapter = new AdbInstagramUiAdapter(serial, undefined, userId);
+  const tiktok = arg('--app', 'instagram').toLowerCase() === 'tiktok';
+  const adapter = tiktok ? TikTokPostAdapter.forDevice(serial, userId) : new AdbInstagramUiAdapter(serial, undefined, userId);
   const started = Date.now();
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     const t = Date.now();

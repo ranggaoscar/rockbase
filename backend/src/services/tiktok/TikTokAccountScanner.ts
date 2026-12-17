@@ -14,9 +14,9 @@ import type { SlotScanResult } from '../instagram/InstagramAccountScanner';
  * end of the name row) and reads every account row. Observed on TikTok 48.0.4 (Indonesian UI,
  * com.ss.android.ugc.trill) on a Redmi Note 9 Pro.
  *
- * HARD RULE: an injected tap on a switcher row does not switch the account on that phone; it
- * removed the tapped account from the phone's list (seen twice live, 16 Dec 2026). Inside the sheet
- * this scanner taps only "Tutup", and `guardTap` refuses any tap that lands on an account row.
+ * The scan is read-only: inside the sheet it taps only "Tutup", and `guardTap` refuses any tap that
+ * lands on an account row. (An instant `input tap` on a row removed accounts on 16 Dec 2026; switching
+ * is done only by TikTokPostAdapter, with a short press on the row's username text.)
  * Resource ids are obfuscated and change per release, so everything is matched on text/content-desc.
  */
 

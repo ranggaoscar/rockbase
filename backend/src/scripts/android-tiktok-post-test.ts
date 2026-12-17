@@ -1,0 +1,173 @@
+/**
+ * Hermetic tests for the TikTok phone post adapter. Fixtures are trimmed from live TikTok 48.0.4 dumps
+ * (Indonesian UI, 1080x2400) with made-up usernames.
+ */
+import assert from 'assert';
+import type { UiNode } from '../services/instagram/AdbInstagramUiAdapter';
+import { UiDumpUnavailableError } from '../services/instagram/AdbInstagramUiAdapter';
+import { InstagramPublishNotApprovedError } from '../services/instagram/InstagramUiAdapter';
+import {
+  albumRows, classifyTikTokPostScreen, descriptionField, guardStory, optionalSheetClose, readGrid, resumeBannerRow,
+  switcherRowPoint, TikTokPostAdapter, TikTokUiTransport,
+} from '../services/tiktok/TikTokPostAdapter';
+
+const P = 'com.ss.android.ugc.trill:id/';
+const n = (text: string, desc: string, id: string, cls: string, clickable: boolean, b: [number, number, number, number], selected = false): UiNode => ({
+  text, contentDesc: desc, resourceId: id ? P + id : '', className: `android.widget.${cls}`, clickable, enabled: true, selected,
+  bounds: { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }, center: { x: Math.round((b[0] + b[2]) / 2), y: Math.round((b[1] + b[3]) / 2) },
+});
+
+const tabs = (active = 'Profil') => [
+  n('', 'Beranda', 'ose', 'FrameLayout', true, [0, 2135, 216, 2168], active === 'Beranda'),
+  n('', 'Buat', 'osa', 'FrameLayout', true, [432, 2135, 648, 2168]),
+  n('', 'Profil', 'osg', 'FrameLayout', true, [864, 2135, 1080, 2168], active === 'Profil'),
+  n('Profil', '', '', 'TextView', false, [0, 0, 0, 0], active === 'Profil'),
+];
+const profile = (handle: string, grid: UiNode[]) => [
+  n('', 'Menu profil', '', 'Button', true, [942, 118, 1058, 228]),
+  n(`${handle}1`, '', 'teq', 'Button', true, [44, 283, 674, 382]),
+  n(`@${handle}`, '', 'taw', 'TextView', true, [44, 388, 290, 429]),
+  n('', 'Video', '', 'FrameLayout', true, [44, 781, 292, 891], true),
+  ...grid, ...tabs(),
+];
+const emptyGrid = [n('Unggah', '', 'upload_work', 'TextView', true, [419, 1278, 661, 1399])];
+const camera = [
+  n('', '', 'upload_hot_area', 'FrameLayout', true, [0, 2055, 187, 2168]),
+  n('FOTO', '', 'yn3', 'TextView', false, [453, 1633, 628, 1724], true),
+  n('KAMERA', '', 'yn3', 'TextView', false, [415, 2112, 665, 2168], true),
+  n('', 'Tutup', 'r7q', 'ImageView', true, [61, 375, 127, 441]),
+];
+const pickerTop = (album: string) => [
+  n('', 'Tutup', 'c09', 'ImageView', true, [22, 102, 138, 223]),
+  n(album, '', 'tv_title', 'TextView', false, [149, 131, 389, 194]),
+  n('Semua', '', '', 'TextView', false, [72, 223, 368, 347], true),
+  n('Video', '', '', 'TextView', false, [424, 223, 701, 347]),
+  n('Foto', '', '', 'TextView', false, [757, 223, 1008, 347]),
+];
+const albums = [
+  n('Terbaru', '', 'l3y', 'TextView', false, [325, 315, 705, 367]), n('1919', '', 'l2v', 'TextView', false, [325, 378, 705, 422]),
+  n('RockBase', '', 'l3y', 'TextView', false, [325, 547, 705, 599]), n('1', '', 'l2v', 'TextView', false, [325, 610, 705, 654]),
+  n('WhatsApp Images', '', 'l3y', 'TextView', false, [325, 1011, 705, 1063]), n('1099', '', 'l2v', 'TextView', false, [325, 1074, 705, 1118]),
+];
+const editor = (song: string) => [
+  n(song, '', 'tv_top_text', 'TextView', false, [408, 197, 652, 317]),
+  n('', '', 'e99', 'LinearLayout', true, [658, 196, 760, 317]), n('', 'Tutup', 'e9_', 'ImageView', false, [661, 229, 760, 284]),
+  n('', 'Bagikan', '', 'Button', true, [926, 333, 1080, 476]),
+  n('', '', 'ty1', 'FrameLayout', true, [33, 2121, 534, 2168]), n('Story Anda', '', 'tv_quick_publish', 'TextView', false, [220, 2154, 454, 2168]),
+  n('', '', 'q5i', 'LinearLayout', true, [545, 2121, 1047, 2168]), n('Berikutnya', '', 'q5k', 'TextView', false, [683, 2154, 908, 2168]),
+];
+const postScreen = (description: string) => [
+  n('Sampul', '', 'l5u', 'TextView', false, [44, 246, 205, 301]),
+  n('Tambahkan judul yang menarik', '', 'hhu', 'EditText', true, [44, 557, 1036, 608]),
+  n(description, '', 'hhq', 'EditText', true, [44, 664, 1036, 1080]),
+  n('Posting', '', 'tr0', 'Button', true, [835, 118, 1036, 206]), // keyboard-time duplicate (top): never pressed
+  n('Draf', '', 'gra', 'Button', true, [33, 2105, 529, 2168]),
+  n('Posting', '', 'tr0', 'Button', true, [551, 2105, 1047, 2168]),
+];
+const switcher = (rows: string[], active: string) => [
+  n('Beralih akun', 'Beralih akun', 'py0', 'TextView', false, [400, 738, 681, 799]),
+  n('', 'Tutup', '', 'Button', true, [948, 708, 1058, 829]),
+  ...rows.flatMap((u, i) => [
+    n('', u, 'ltp', 'Button', true, [0, 862 + i * 198, 1080, 1060 + i * 198], u === active),
+    n(u, '', 'nfj', 'TextView', false, [231, 934 + i * 198, 231 + u.length * 22, 989 + i * 198], u === active),
+  ]),
+  n('', 'Tambah akun', 'ltp', 'Button', true, [0, 862 + rows.length * 198, 1080, 2168]),
+  n('Tambah akun', '', 'nfj', 'TextView', false, [231, 934 + rows.length * 198, 508, 2168]),
+];
+
+// ── screen classification (the camera layer stays in picker dumps) ──
+assert.strictEqual(classifyTikTokPostScreen(profile('alpha.one', emptyGrid)), 'OWN_PROFILE');
+assert.strictEqual(classifyTikTokPostScreen(camera), 'CAMERA');
+assert.strictEqual(classifyTikTokPostScreen([...camera, ...pickerTop('Terbaru')]), 'PICKER');
+assert.strictEqual(classifyTikTokPostScreen([...camera, ...pickerTop('Terbaru'), ...albums]), 'ALBUMS');
+assert.strictEqual(classifyTikTokPostScreen(editor('dreamcore')), 'EDITOR');
+assert.strictEqual(classifyTikTokPostScreen(postScreen('Buat deskripsi yang panjang')), 'POST');
+assert.strictEqual(classifyTikTokPostScreen(switcher(['alpha.one', 'beta_two'], 'alpha.one')), 'SWITCHER');
+assert.deepStrictEqual(albumRows(albums).map((a) => [a.name.text, a.count]), [['Terbaru', 1919], ['RockBase', 1], ['WhatsApp Images', 1099]]);
+
+// ── "Story Anda" publishes at once: any tap on its box (including the clipped lower part) is refused ──
+const ed = editor('Tambah suara');
+assert.throws(() => guardStory(ed, 283, 2144), /Story Anda/);
+assert.throws(() => guardStory(ed, 300, 2230), /Story Anda/);
+assert.doesNotThrow(() => guardStory(ed, 796, 2144)); // Berikutnya
+assert.doesNotThrow(() => guardStory(ed, 709, 256)); // remove-song ✕
+
+// ── description field = the tall EditText (not the title) ──
+assert.strictEqual(descriptionField(postScreen('x'))!.bounds.y1, 664);
+
+// ── switcher: tap the username text of exactly one row, never "Tambah akun" ──
+const sheet = switcher(['alpha.one', 'beta_two', 'gamma.3'], 'alpha.one');
+const point = switcherRowPoint(sheet, 'beta_two')!;
+assert.ok(point.y > 1060 && point.y < 1258 && point.x < 600, 'center of beta_two text, inside its row');
+assert.strictEqual(switcherRowPoint(sheet, 'not.there'), null);
+assert.throws(() => switcherRowPoint([...sheet, n('beta_two', '', 'nfj', 'TextView', false, [231, 1140, 400, 1180])], 'beta_two'), /exactly once/);
+
+// ── profile grid ──
+assert.strictEqual(readGrid(profile('a', emptyGrid), 2400), 0);
+const tile = (y: number) => n('0', '', 'tv_play_count', 'TextView', false, [20, y, 120, y + 40]);
+assert.strictEqual(readGrid(profile('a', [tile(1200)]), 2400), 1);
+assert.strictEqual(readGrid(profile('a', [tile(1200), tile(2100)]), 2400), null, 'a grid reaching the bottom cannot be counted');
+
+// ── optional sheets: only whitelisted titles, only their close button ──
+const phoneSheet = [
+  n('', 'Tutup', '', 'Button', true, [948, 504, 1058, 625]),
+  n('Tambah nomor telepon', '', 'r9x', 'TextView', false, [88, 636, 992, 724]),
+  n('Nomor telepon', '', '', 'EditText', true, [401, 1034, 931, 1089]),
+  n('Lanjutkan', '', 'lg8', 'Button', true, [88, 1327, 992, 1459]),
+];
+assert.strictEqual(optionalSheetClose(phoneSheet)!.center.x, 1003);
+assert.strictEqual(optionalSheetClose([n('Verifikasi akun', '', '', 'TextView', false, [88, 636, 992, 724]), phoneSheet[0]]), null);
+
+// ── resume card ("Lanjut mengedit postingan ini?"): a wide red pill in the top band ──
+const frame = (pill: { y: number; x1: number; x2: number } | null) => {
+  const width = 1080, height = 2400, rgba = Buffer.alloc(width * height * 4, 255);
+  const paint = (x1: number, x2: number, y1: number, y2: number) => {
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) { const i = (y * width + x) * 4; rgba[i] = 254; rgba[i + 1] = 44; rgba[i + 2] = 85; }
+  };
+  paint(598, 672, 310, 350); // "9+" badge on a normal profile
+  if (pill) paint(pill.x1, pill.x2, pill.y, pill.y + 70);
+  return { width, height, rgba };
+};
+assert.strictEqual(resumeBannerRow(frame(null)), null);
+assert.ok(resumeBannerRow(frame({ y: 250, x1: 634, x2: 1024 })) !== null);
+
+// ── adapter: Posting is refused without approval and pressed once, bottom button only ──
+class FakeTransport implements TikTokUiTransport {
+  readonly userId = 0;
+  taps: [number, number][] = [];
+  screen: UiNode[] = postScreen('Armany Grey');
+  async launch() {} async forceStop() {}
+  async focused() { return { user: 0, pkg: 'com.ss.android.ugc.trill' }; }
+  async dump() { if (!this.screen.length) throw new UiDumpUnavailableError('could not get idle state'); return this.screen; }
+  async tap(x: number, y: number) { this.taps.push([x, y]); }
+  async swipe() {} async back() {} async key() {} async sendText() {}
+  async keyboardShown() { return false; }
+  async screenSize() { return { width: 1080, height: 2400 }; }
+  async screenshot() { return Buffer.from('\x89PNG'); }
+  async screenRaw() { return frame(null); }
+  async ensureGalleryAccess() { return []; }
+  async packageName() { return 'com.ss.android.ugc.trill'; }
+}
+(async () => {
+  const fake = new FakeTransport();
+  const adapter = new TikTokPostAdapter(fake, 1);
+  const prior = process.env.ANDROID_PUBLISH_APPROVED;
+  process.env.ANDROID_PUBLISH_APPROVED = 'false';
+  await assert.rejects(adapter.pressShare(), InstagramPublishNotApprovedError);
+  assert.strictEqual(fake.taps.length, 0);
+  process.env.ANDROID_PUBLISH_APPROVED = 'true';
+  await adapter.pressShare();
+  assert.deepStrictEqual(fake.taps, [[799, 2137]], 'exactly one tap, on the bottom Posting button');
+  fake.screen = editor('Tambah suara');
+  await assert.rejects(adapter.pressShare(), /Posting was not pressed/);
+  assert.strictEqual(fake.taps.length, 1);
+  if (prior === undefined) delete process.env.ANDROID_PUBLISH_APPROVED; else process.env.ANDROID_PUBLISH_APPROVED = prior;
+
+  const prepared = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: postScreen('Armany Grey\n#marmer ') }), 1)
+    .verifyPreparedState({ caption: 'Armany Grey\n#marmer' });
+  assert.ok(prepared.ok, prepared.detail);
+  const wrong = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: postScreen('Other text') }), 1)
+    .verifyPreparedState({ caption: 'Armany Grey' });
+  assert.ok(!wrong.ok);
+  console.log('PASS android-tiktok-post: screens, album, Story guard, switcher point, grid, optional sheet, resume card, single Posting');
+})().catch((error) => { console.error(error); process.exit(1); });
