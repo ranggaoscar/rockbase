@@ -64,6 +64,19 @@ const postScreen = (description: string) => [
   n('Draf', '', 'gra', 'Button', true, [33, 2105, 529, 2168]),
   n('Posting', '', 'tr0', 'Button', true, [551, 2105, 1047, 2168]),
 ];
+// Video post screen (live 17 Dec): one description field, cover labelled "Edit sampul", location chips never tapped.
+const videoPost = (description: string) => [
+  n('', '@2131823663', 'c06', 'Button', true, [17, 102, 139, 223]),
+  n('Pratinjau', '', 't3k', 'Button', true, [855, 102, 1080, 223]),
+  n(description, '', 'hhq', 'EditText', true, [44, 246, 662, 675]),
+  n('', '@2131823500', 'l24', 'ImageView', true, [706, 246, 1036, 686]),
+  n('Edit sampul', '', 'e8y', 'TextView', false, [728, 592, 1014, 664]),
+  n('Tagar', '', 'bju', 'Button', true, [44, 719, 242, 807]),
+  n('Lokasi', '', 'zyf', 'TextView', false, [122, 919, 246, 971]),
+  n('Semua orang dapat melihat posting ini', '', 'zyf', 'TextView', false, [122, 1172, 879, 1224]),
+  n('Draf', '', 'gra', 'Button', true, [33, 2105, 529, 2168]),
+  n('Posting', '', 'tr0', 'Button', true, [551, 2105, 1047, 2168]),
+];
 const switcher = (rows: string[], active: string) => [
   n('Beralih akun', 'Beralih akun', 'py0', 'TextView', false, [400, 738, 681, 799]),
   n('', 'Tutup', '', 'Button', true, [948, 708, 1058, 829]),
@@ -161,8 +174,8 @@ class FakeTransport implements TikTokUiTransport {
   readonly userId = 0;
   taps: [number, number][] = [];
   screen: UiNode[] = postScreen('Armany Grey');
-  async launch() {} async forceStop() {}
-  async focused() { return { user: 0, pkg: 'com.ss.android.ugc.trill' }; }
+  async launch() {} async forceStop() {} async warmRelaunch() {}
+  async focused(): Promise<{ user: number; pkg: string } | null> { return { user: 0, pkg: 'com.ss.android.ugc.trill' }; }
   /** Screens shown after each tap (in order); the last one stays. */
   next: UiNode[][] = [];
   async dump() { if (!this.screen.length) throw new UiDumpUnavailableError('could not get idle state'); return this.screen; }
@@ -176,6 +189,38 @@ class FakeTransport implements TikTokUiTransport {
   async packageName() { return 'com.ss.android.ugc.trill'; }
 }
 (async () => {
+  // The stalled gallery looks identical to CAMERA in XML. Back leaves the spinner over the profile.
+  const stalled = frame(null);
+  for (let x = 440; x <= 640; x++) {
+    const rgb = x >= 510 && x <= 534 ? [254, 44, 85] : x >= 542 && x <= 569 ? [37, 244, 238] : [54, 58, 65];
+    stalled.rgba.set(rgb, (1139 * stalled.width + x) * 4);
+  }
+  class StalledGallery extends FakeTransport {
+    screen = profile('alpha.one', emptyGrid);
+    backs = 0; restarts = 0; overlay = true; after = 'alpha.one'; stuck = false;
+    async screenRaw() { return this.overlay && (this.backs > 0 || this.screen === camera) ? stalled : frame(null); }
+    async tap(x: number, y: number) {
+      await super.tap(x, y);
+      if (this.screen !== camera) this.screen = camera;
+      else if (this.restarts && !this.stuck) this.screen = [...camera, ...pickerTop('Terbaru')];
+    }
+    async back() { this.backs++; this.screen = profile('alpha.one', emptyGrid); }
+    async warmRelaunch() { this.restarts++; this.overlay = false; this.screen = profile(this.after, emptyGrid); }
+  }
+  const stalledGallery = new StalledGallery();
+  await new TikTokPostAdapter(stalledGallery, 1).openCreatePost('alpha.one');
+  assert.strictEqual(classifyTikTokPostScreen(stalledGallery.screen), 'PICKER');
+  assert.deepStrictEqual([stalledGallery.backs, stalledGallery.restarts], [1, 1]);
+  const changed = new StalledGallery(); changed.after = 'beta_two';
+  await assert.rejects(new TikTokPostAdapter(changed, 1).openCreatePost('alpha.one'), /profile changed/);
+  assert.strictEqual(changed.taps.filter(([x]) => x === 540).length, 1, 'no second Create on a different account');
+  const unknown = new StalledGallery(); unknown.overlay = false;
+  await assert.rejects(new TikTokPostAdapter(unknown, 1).openCreatePost('alpha.one'), /gallery did not open/);
+  assert.deepStrictEqual([unknown.backs, unknown.restarts], [0, 0]);
+  const twice = new StalledGallery(); twice.stuck = true;
+  await assert.rejects(new TikTokPostAdapter(twice, 1).openCreatePost('alpha.one'), /gallery did not open/);
+  assert.deepStrictEqual([twice.backs, twice.restarts], [1, 1]);
+  console.log('PASS TikTok pre-selection gallery recovery: same profile only, bounded, unknown overlay refused');
   const fake = new FakeTransport();
   const adapter = new TikTokPostAdapter(fake, 1);
   const prior = process.env.ANDROID_PUBLISH_APPROVED;
@@ -201,5 +246,53 @@ class FakeTransport implements TikTokUiTransport {
   const wrong = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: postScreen('Other text') }), 1)
     .verifyPreparedState({ caption: 'Armany Grey' });
   assert.ok(!wrong.ok);
+  // ── video ──
+  assert.strictEqual(classifyTikTokPostScreen(videoPost('Golden')), 'POST');
+  const videoReady = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: videoPost('Golden\n#batualam ') }), 1)
+    .verifyPreparedState({ caption: 'Golden\n#batualam' });
+  assert.ok(videoReady.ok && /one video/.test(videoReady.detail), videoReady.detail);
+  assert.strictEqual(await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: videoPost('Golden') }), 1).reachPublishBoundary(), 'direct');
+  await assert.rejects(new TikTokPostAdapter(new FakeTransport(), 1).selectStagedImage('/sdcard/Pictures/RockBase/a.mov'), /one video \(MP4\)/);
+  const reel = new FakeTransport(); reel.screen = videoPost('Golden');
+  process.env.ANDROID_PUBLISH_APPROVED = 'false';
+  await assert.rejects(new TikTokPostAdapter(reel, 1).pressReelShare('direct_only'), InstagramPublishNotApprovedError);
+  assert.strictEqual(reel.taps.length, 0);
+  process.env.ANDROID_PUBLISH_APPROVED = 'true';
+  reel.next = [profile('alpha.one', emptyGrid)];
+  await new TikTokPostAdapter(reel, 1).pressReelShare('direct_only');
+  assert.deepStrictEqual(reel.taps, [[799, 2137]], 'video: one press on the bottom Posting button');
+  // Activity change: the focused window is empty for a moment; the press waits for TikTok instead of failing.
+  class Flicker extends FakeTransport { gaps = 1; async focused() { return this.gaps-- > 0 ? null : super.focused(); } }
+  const flicker = new Flicker(); flicker.next = [profile('alpha.one', emptyGrid)];
+  await new TikTokPostAdapter(flicker, 1).pressShare();
+  assert.deepStrictEqual(flicker.taps, [[799, 2137]]);
+  const gone = new Flicker(); gone.gaps = 9;
+  await assert.rejects(new TikTokPostAdapter(gone, 1).pressShare(), /not in the foreground/);
+  assert.strictEqual(gone.taps.length, 0, 'another app in front: nothing pressed');
+  if (prior === undefined) delete process.env.ANDROID_PUBLISH_APPROVED; else process.env.ANDROID_PUBLISH_APPROVED = prior;
+  // Unshared video: post screen -> editor -> gallery (video Back lands there) -> camera -> profile.
+  class Composer extends FakeTransport {
+    steps: UiNode[][]; i = 0;
+    constructor(end: string) { super(); this.steps = [videoPost('Golden'), editor('Tambah suara'), [...camera, ...pickerTop('RockBase')], camera, profile(end, emptyGrid)]; this.screen = this.steps[0]; }
+    async back() { this.screen = this.steps[++this.i]; }
+    async tap(x: number, y: number) { this.taps.push([x, y]); this.screen = this.steps[++this.i]; }
+  }
+  const leave = new Composer('alpha.one');
+  assert.strictEqual(await new TikTokPostAdapter(leave, 1).abandonUnsharedReel('@alpha.one'), true);
+  assert.deepStrictEqual(leave.taps, [[80, 163], [94, 408]], 'gallery Tutup, then camera Tutup; never Draf or Posting');
+  assert.strictEqual(await new TikTokPostAdapter(new Composer('beta_two'), 1).abandonUnsharedReel('alpha.one'), false);
+  // Start of a job: profile undumpable (endless animation) -> one cold restart, then the profile.
+  class Frozen extends FakeTransport {
+    stops = 0; keepFrozen = false; screen: UiNode[] = [];
+    async forceStop() { this.stops++; }
+    async launch() { if (this.stops && !this.keepFrozen) this.screen = profile('alpha.one', emptyGrid); }
+  }
+  const frozen = new Frozen();
+  await new TikTokPostAdapter(frozen, 1).ensureInstagramForeground();
+  assert.strictEqual(frozen.stops, 1);
+  const still = new Frozen(); still.keepFrozen = true;
+  await assert.rejects(new TikTokPostAdapter(still, 1).ensureInstagramForeground(), /could not be read/);
+  assert.strictEqual(still.stops, 1, 'restarted once only');
+  console.log('PASS TikTok video: post screen, direct surface, approved single press, focus gap, discard to the same profile, one cold restart');
   console.log('PASS android-tiktok-post: screens, album, Story guard, switcher point, grid, optional sheet, resume card, prompts, public confirm, single Posting');
 })().catch((error) => { console.error(error); process.exit(1); });

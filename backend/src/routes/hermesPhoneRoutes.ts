@@ -187,10 +187,8 @@ async function preparePhonePost(accountId: unknown, caption: unknown, media: unk
   if (!skipLogin && !inventory) return [409, `No scan for @${account.username} on this phone and slot. Scan the phone and check the mapping.`];
   try {
     const { file, sha256, prepared } = await resolveUpload(media);
-    // TikTok on the phone: photo posts only (video posting is not built yet).
-    if (account.platform === 'TikTok' && (phoneMediaKind(file) !== 'PHOTO' || reelPublish !== undefined)) {
-      return [400, 'TikTok phone posts support one photo (JPG/PNG) for now; video is not supported yet'];
-    }
+    // TikTok videos follow the Reel rules: without reelPublish they are prepared and discarded for review;
+    // with it, they publish only from the direct surface (own sound, TikTok's suggested song removed).
     if (reelPublish !== undefined) {
       if (!isReelPublish(reelPublish) || phoneMediaKind(file) !== 'REEL' || account.homeDevice.kind !== 'PHYSICAL') {
         return [400, 'reelPublish requires a physical phone, MP4 and direct_only, disable_meta_ai or allow_meta_ai'];

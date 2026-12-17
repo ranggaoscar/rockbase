@@ -12,6 +12,7 @@ import {
   InstagramImageSelection, InstagramPreparedState, InstagramPublishExpectation, InstagramPublishNotApprovedError,
   InstagramPublishVerification, InstagramScreenExpectationError, InstagramSecurityError, InstagramSecurityState, InstagramUiAdapter,
 } from '../instagram/InstagramUiAdapter';
+import type { ReelPublish } from '../instagram/ReelPublish';
 import { classifyTikTokScreen, ownHandle, parseTikTokSwitcher, switcherOpener, switcherRetryPoint, TIKTOK_USERNAME_RE } from './TikTokAccountScanner';
 import { TIKTOK_PACKAGES } from './tiktokPackages';
 
@@ -59,7 +60,8 @@ const T = {
   drafts: /^(Draf|Drafts?)$/i,
   all: /^(Semua|All)$/i,
   photo: /^(Foto|Photos?)$/i,
-  cover: /^(Sampul|Cover)$/i,
+  cover: /^(Sampul|Cover|Edit sampul|Edit cover)$/i,
+  videoCover: /^(Edit sampul|Edit cover)$/i,
   emptyGrid: /^(Unggah|Upload)$/i,
   videoTab: /^(Video|Videos|Postingan|Posts)$/i,
   hint: /^(Buat deskripsi|Tambah deskripsi|Tambahkan deskripsi|Add description|Describe your|Write a long description)/i,
@@ -69,6 +71,7 @@ const T = {
 export interface TikTokUiTransport {
   readonly userId: number;
   launch(): Promise<void>;
+  warmRelaunch(): Promise<void>;
   forceStop(): Promise<void>;
   /** Focused window: Android user and package, or null. */
   focused(): Promise<{ user: number; pkg: string } | null>;
@@ -115,6 +118,12 @@ export class AdbTikTokUiTransport implements TikTokUiTransport {
     const m = /mCurrentFocus=Window\{[^}]*?\s+u(\d+)\s+([\w.]+)\//.exec(out);
     return m ? { user: Number(m[1]), pkg: m[2] } : null;
   }
+  async warmRelaunch() {
+    await this.adb(['shell', 'input', 'keyevent', 'KEYCODE_HOME']);
+    await delay(1500);
+    await this.launch();
+    await delay(4000);
+  }
   async dump() {
     const remote = '/sdcard/rockbase-ui-dump.xml';
     let out = '';
@@ -131,10 +140,7 @@ export class AdbTikTokUiTransport implements TikTokUiTransport {
       // the status bar as the active window.
       if (/null root node/i.test(out) && !refocused) {
         refocused = true;
-        await this.adb(['shell', 'input', 'keyevent', 'KEYCODE_HOME']);
-        await delay(1500);
-        await this.launch();
-        await delay(4000);
+        await this.warmRelaunch();
       } else if (attempt === 1) break;
     }
     const reason = out.split(/\r?\n/).map((l) => l.trim()).find((l) => /^ERROR|idle state|null root/i.test(l));
@@ -186,6 +192,17 @@ export function classifyTikTokPostScreen(nodes: UiNode[]): TikTokScreenKind {
   if (nodes.some((n) => ID('upload_hot_area').test(n.resourceId)) && nodes.some((n) => isText(n, T.camera))) return 'CAMERA';
   if (base === 'OWN_PROFILE' || base === 'MAIN') return base;
   return 'UNKNOWN';
+}
+
+/** TikTok 48.0.4: the frozen two-dot loader is absent from XML. Only match the measured layout. */
+export function gallerySpinner({ width, height, rgba }: RawScreen): boolean {
+  if (width !== 1080 || height !== 2400 || rgba.length !== width * height * 4) return false;
+  const near = (x: number, r: number, g: number, b: number) => {
+    const i = (1139 * width + x) * 4;
+    return Math.abs(rgba[i] - r) <= 8 && Math.abs(rgba[i + 1] - g) <= 8 && Math.abs(rgba[i + 2] - b) <= 8;
+  };
+  return [456, 503, 581, 624].every(x => near(x, 54, 58, 65))
+    && near(522, 254, 44, 85) && near(555, 37, 244, 238);
 }
 
 /** The clickable container of the editor's "Story Anda" button (a tap there publishes a Story). */
@@ -360,7 +377,12 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
   }
 
   private async requireForeground() {
-    if (!await this.ownsForeground()) throw new InstagramScreenExpectationError('TikTok (this app slot) is not in the foreground');
+    // Activity changes (e.g. Back from the video editor to the gallery) leave no focused window for a moment.
+    for (let i = 0; i < 3; i++) {
+      if (await this.ownsForeground()) return;
+      await delay(Math.min(500, this.pauseMs));
+    }
+    throw new InstagramScreenExpectationError('TikTok (this app slot) is not in the foreground');
   }
 
   private rememberTabs(nodes: UiNode[]) {
@@ -524,9 +546,22 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     await delay(this.pauseMs * 3);
     if (!await this.ownsForeground()) throw new InstagramScreenExpectationError('TikTok did not come to the foreground in this app slot');
     try { await this.toProfile(); } catch (error) {
-      if (!(error instanceof InstagramScreenExpectationError) || !/composer is open/.test(error.message)) throw error;
-      // An earlier run left an unpublished composer open: close it (nothing is posted by leaving).
-      await this.leaveComposer();
+      if (!(error instanceof InstagramScreenExpectationError)) throw error;
+      if (/composer is open/.test(error.message)) {
+        // An earlier run left an unpublished composer open: close it (nothing is posted by leaving).
+        await this.leaveComposer();
+        await this.toProfile();
+        return;
+      }
+      if (!/could not be read/.test(error.message)) throw error;
+      // Observed on HP-1 (17 Dec): after hours on the profile TikTok kept rendering an invisible animation at
+      // ~60 fps, so uiautomator never saw an idle screen. A warm relaunch kept it; a cold start cleared it.
+      // Only at the start of a job, once: nothing of this job is open yet.
+      await this.transport.forceStop();
+      await delay(this.pauseMs);
+      await this.transport.launch();
+      await delay(this.pauseMs * 6);
+      if (!await this.ownsForeground()) throw new InstagramScreenExpectationError('TikTok did not come back to the foreground after a restart');
       await this.toProfile();
     }
   }
@@ -622,21 +657,48 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
   // ── compose ──────────────────────────────────────────────────────────────────────────────────
   async openCreatePost(expectedUsername?: string): Promise<void> {
     const nodes = await this.toProfile();
-    if (expectedUsername !== undefined && ownHandle(nodes)?.username.toLowerCase() !== expectedUsername.replace(/^@/, '').toLowerCase()) {
+    const handle = ownHandle(nodes)?.username.toLowerCase();
+    if (!handle || (expectedUsername !== undefined && handle !== expectedUsername.replace(/^@/, '').toLowerCase())) {
       throw new InstagramScreenExpectationError('TikTok profile changed before Create; review the phone');
     }
+    try {
+      await this.openGallery(nodes);
+    } catch (error) {
+      // Only before selection, after the normal navigation retries. Never repeat a publish or leave an editor.
+      if (!(error instanceof InstagramScreenExpectationError) || error.message !== 'TikTok gallery did not open') throw error;
+      const current = await this.read(1);
+      if (!current || classifyTikTokPostScreen(current) !== 'CAMERA' || !gallerySpinner(await this.transport.screenRaw())) throw error;
+      await this.requireForeground();
+      await this.transport.back();
+      const checkProfile = async () => {
+        const profile = await this.waitFor(['OWN_PROFILE'], 'TikTok profile missing during gallery recovery', 3);
+        if (ownHandle(profile)?.username.toLowerCase() !== handle) {
+          throw new InstagramScreenExpectationError('TikTok profile changed during gallery recovery');
+        }
+        await this.requireForeground();
+        return profile;
+      };
+      await checkProfile();
+      await this.transport.warmRelaunch();
+      const restored = await checkProfile();
+      if (gallerySpinner(await this.transport.screenRaw())) throw error;
+      await this.openGallery(restored);
+    }
+  }
+
+  private async openGallery(nodes: UiNode[]): Promise<void> {
     const create = nodes.find((n) => n.clickable && isDesc(n, T.create) && n.bounds.y1 > 1500);
     if (!create) throw new InstagramScreenExpectationError('TikTok Create tab not found');
-    let camera = await this.navigate(nodes, create.center, 'OWN_PROFILE', ['CAMERA', 'PICKER'], 'TikTok camera did not open');
+    const camera = await this.navigate(nodes, create.center, 'OWN_PROFILE', ['CAMERA', 'PICKER'], 'TikTok camera did not open');
     if (classifyTikTokPostScreen(camera) === 'PICKER') return;
     const gallery = camera.find((n) => ID('upload_hot_area').test(n.resourceId) && visible(n));
     if (!gallery) throw new InstagramScreenExpectationError('TikTok gallery button not found');
     // The thumbnail is drawn at the bottom of its (nav-bar clipped) box: tap inside the thumbnail.
-    camera = await this.navigate(camera, { x: gallery.center.x, y: gallery.bounds.y2 - 12 }, 'CAMERA', ['PICKER', 'ALBUMS'], 'TikTok gallery did not open');
+    await this.navigate(camera, { x: gallery.center.x, y: gallery.bounds.y2 - 12 }, 'CAMERA', ['PICKER', 'ALBUMS'], 'TikTok gallery did not open');
   }
 
   async selectStagedImage(remotePath: string): Promise<InstagramImageSelection> {
-    if (!/\.(jpe?g|png)$/i.test(remotePath)) throw new InstagramScreenExpectationError('TikTok posting supports photos only for now');
+    if (!/\.(jpe?g|png|mp4)$/i.test(remotePath)) throw new InstagramScreenExpectationError('TikTok posting supports one photo (JPG/PNG) or one video (MP4)');
     let nodes = await this.waitFor(['PICKER', 'ALBUMS'], 'TikTok gallery is not open');
     const title = () => nodes.find((n) => ID('tv_title').test(n.resourceId));
     if (classifyTikTokPostScreen(nodes) === 'PICKER' && title()?.text.trim() !== T.album) {
@@ -746,11 +808,16 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     return posts.length === 1 ? posts[0] : null;
   }
 
-  async reachPublishBoundary(): Promise<void> {
+  /**
+   * 'direct': the post screen is open with its own sound (enterCaption removed TikTok's suggested song and
+   * verified "Tambah suara"), no other prompt in between. The only surface a TikTok video may publish from.
+   */
+  async reachPublishBoundary(_mode?: ReelPublish): Promise<'direct'> {
     await this.hideKeyboard();
     const nodes = await this.waitFor(['POST'], 'TikTok post screen is not open');
     const { height } = await this.transport.screenSize();
     if (!this.postButton(nodes, height)) throw new InstagramScreenExpectationError('TikTok Posting button is not reachable');
+    return 'direct';
   }
 
   async verifyPreparedState(expected: { caption: string }): Promise<InstagramPreparedState> {
@@ -761,10 +828,11 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     const button = this.postButton(nodes, height);
     const field = descriptionField(nodes);
     const covers = nodes.filter((n) => isText(n, T.cover) && visible(n)).length;
+    const video = nodes.some((n) => isText(n, T.videoCover) && visible(n));
     const captionText = field ? normalizeCaption(field.text) : null;
     const captionOk = captionText === normalizeCaption(expected.caption);
     const ok = !!button && captionOk && covers === 1 && !await this.transport.keyboardShown();
-    return { ok, detail: ok ? 'TikTok post screen prepared with one photo and the approved caption'
+    return { ok, detail: ok ? `TikTok post screen prepared with one ${video ? 'video' : 'photo'} and the approved caption`
       : `post screen incomplete (posting button ${button ? 'ok' : 'missing'}, caption ${captionOk ? 'ok' : 'differs'}, covers ${covers})`,
       shareSelector: button ? 'text=Posting (bottom bar, right of Draf)' : null, captionText, captionReadable: true, selectedImageCount: covers };
   }
@@ -790,6 +858,18 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
       if (confirm) { await this.tapPoint(after, confirm.center.x, confirm.center.y); return; }
       if (classifyTikTokPostScreen(after) !== 'POST') return;
     }
+  }
+
+  /** A video publishes through the same single Posting press, after the worker re-checked its Reel approval. */
+  async pressReelShare(_mode: ReelPublish): Promise<void> {
+    await this.pressShare();
+  }
+
+  /** Discard the video this session staged and never shared; true only back on this account's profile. */
+  async abandonUnsharedReel(username: string): Promise<boolean> {
+    await this.leaveComposer();
+    const nodes = await this.toProfile();
+    return ownHandle(nodes)?.username.toLowerCase() === username.replace(/^@/, '').toLowerCase();
   }
 
   // ── after publishing ─────────────────────────────────────────────────────────────────────────
