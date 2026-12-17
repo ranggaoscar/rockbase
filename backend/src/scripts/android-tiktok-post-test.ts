@@ -7,7 +7,7 @@ import type { UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { UiDumpUnavailableError } from '../services/instagram/AdbInstagramUiAdapter';
 import { InstagramPublishNotApprovedError } from '../services/instagram/InstagramUiAdapter';
 import {
-  albumRows, classifyTikTokPostScreen, descriptionField, guardStory, optionalSheetClose, readGrid, resumeBannerRow,
+  albumRows, classifyTikTokPostScreen, descriptionField, guardStory, optionalSheetClose, promptDismissal, publicPostConfirm, readGrid, resumeBannerRow,
   switcherRowPoint, TikTokPostAdapter, TikTokUiTransport,
 } from '../services/tiktok/TikTokPostAdapter';
 
@@ -118,6 +118,31 @@ const phoneSheet = [
 assert.strictEqual(optionalSheetClose(phoneSheet)!.center.x, 1003);
 assert.strictEqual(optionalSheetClose([n('Verifikasi akun', '', '', 'TextView', false, [88, 636, 992, 724]), phoneSheet[0]]), null);
 
+// ── prompts after posting: refuse / close only, exact wording ──
+const contactsPrompt = [
+  n('', 'Dialog', 'visual_area', 'FrameLayout', false, [155, 841, 925, 1531]),
+  n('Untuk terhubung dengan orang yang Anda kenal di TikTok, izinkan akses ke kontak Anda di pengaturan perangkat.', '', 'feq', 'TextView', false, [210, 907, 859, 1212]),
+  n('Buka pengaturan', '', '', 'Button', true, [155, 1268, 925, 1399]),
+  n('Jangan izinkan', '', '', 'Button', true, [155, 1400, 925, 1531]),
+];
+assert.deepStrictEqual([promptDismissal(contactsPrompt)!.node.text, promptDismissal(contactsPrompt)!.system], ['Jangan izinkan', false]);
+const M = (id: string, text: string, clickable: boolean, b: [number, number, number, number]): UiNode =>
+  ({ ...n(text, '', '', 'Button', clickable, b), resourceId: `com.lbe.security.miui:id/${id}` });
+const shortcut = [M('permission_group_title', 'tambah pintasan ke Layar utama', false, [177, 1841, 903, 1908]),
+  M('button2', 'Tolak (4)', true, [80, 2050, 520, 2168]), M('button1', 'Izinkan', true, [559, 2050, 1000, 2168])];
+assert.deepStrictEqual([promptDismissal(shortcut)!.node.text, promptDismissal(shortcut)!.system], ['Tolak (4)', true]);
+assert.strictEqual(promptDismissal([M('permission_group_title', 'akses lokasi', false, [177, 1841, 903, 1908]), shortcut[1]]), null, 'other permissions are not answered');
+assert.strictEqual(promptDismissal(profile('a', emptyGrid)), null);
+const publicDialog = [
+  n('Posting video secara publik?', '', 'zyf', 'TextView', false, [210, 792, 870, 930]),
+  n('Akun Anda ditetapkan menjadi publik dan video publik Anda akan terlihat oleh semua orang.', '', 'feq', 'TextView', false, [210, 963, 859, 1327]),
+  n('Posting Sekarang', '', '', 'Button', true, [155, 1383, 925, 1514]),
+  n('Batalkan', '', '', 'Button', true, [155, 1515, 925, 1646]),
+];
+assert.strictEqual(publicPostConfirm(publicDialog)!.text, 'Posting Sekarang');
+assert.strictEqual(publicPostConfirm(contactsPrompt), null);
+assert.strictEqual(promptDismissal(publicDialog), null, 'the publish confirmation is never refused or closed as a prompt');
+
 // ── resume card ("Lanjut mengedit postingan ini?"): a wide red pill in the top band ──
 const frame = (pill: { y: number; x1: number; x2: number } | null) => {
   const width = 1080, height = 2400, rgba = Buffer.alloc(width * height * 4, 255);
@@ -138,8 +163,10 @@ class FakeTransport implements TikTokUiTransport {
   screen: UiNode[] = postScreen('Armany Grey');
   async launch() {} async forceStop() {}
   async focused() { return { user: 0, pkg: 'com.ss.android.ugc.trill' }; }
+  /** Screens shown after each tap (in order); the last one stays. */
+  next: UiNode[][] = [];
   async dump() { if (!this.screen.length) throw new UiDumpUnavailableError('could not get idle state'); return this.screen; }
-  async tap(x: number, y: number) { this.taps.push([x, y]); }
+  async tap(x: number, y: number) { this.taps.push([x, y]); if (this.next.length) this.screen = this.next.shift()!; }
   async swipe() {} async back() {} async key() {} async sendText() {}
   async keyboardShown() { return false; }
   async screenSize() { return { width: 1080, height: 2400 }; }
@@ -161,6 +188,11 @@ class FakeTransport implements TikTokUiTransport {
   fake.screen = editor('Tambah suara');
   await assert.rejects(adapter.pressShare(), /Posting was not pressed/);
   assert.strictEqual(fake.taps.length, 1);
+  // First public post: Posting, then "Posting Sekarang" exactly once; never "Batalkan".
+  const first = new FakeTransport();
+  first.next = [publicDialog, profile('a', emptyGrid)];
+  await new TikTokPostAdapter(first, 1).pressShare();
+  assert.deepStrictEqual(first.taps, [[799, 2137], [540, 1449]]);
   if (prior === undefined) delete process.env.ANDROID_PUBLISH_APPROVED; else process.env.ANDROID_PUBLISH_APPROVED = prior;
 
   const prepared = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: postScreen('Armany Grey\n#marmer ') }), 1)
@@ -169,5 +201,5 @@ class FakeTransport implements TikTokUiTransport {
   const wrong = await new TikTokPostAdapter(Object.assign(new FakeTransport(), { screen: postScreen('Other text') }), 1)
     .verifyPreparedState({ caption: 'Armany Grey' });
   assert.ok(!wrong.ok);
-  console.log('PASS android-tiktok-post: screens, album, Story guard, switcher point, grid, optional sheet, resume card, single Posting');
+  console.log('PASS android-tiktok-post: screens, album, Story guard, switcher point, grid, optional sheet, resume card, prompts, public confirm, single Posting');
 })().catch((error) => { console.error(error); process.exit(1); });

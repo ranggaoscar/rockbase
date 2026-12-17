@@ -274,6 +274,39 @@ export function optionalSheetClose(nodes: UiNode[]): UiNode | null {
   return closes.length === 1 ? closes[0] : null;
 }
 
+/**
+ * Prompts TikTok (or MIUI on its behalf) shows after a post or a switch. Each is matched on its exact
+ * wording and answered with its refusal / close control only; nothing is ever allowed or filled in.
+ * `system` = drawn by MIUI's permission manager, not by TikTok (focus is on that dialog).
+ */
+const MIUI_PERMISSION = 'com.lbe.security.miui';
+export function promptDismissal(nodes: UiNode[]): { node: UiNode; what: string; system: boolean } | null {
+  const sheet = optionalSheetClose(nodes);
+  if (sheet) return { node: sheet, what: 'phone number sheet', system: false };
+  const contacts = nodes.some((n) => visible(n) && /izinkan akses ke kontak Anda|allow access to your contacts/i.test(n.text));
+  if (contacts) {
+    const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don't allow)$/i.test(n.text.trim()));
+    if (deny.length === 1) return { node: deny[0], what: 'contacts prompt', system: false };
+  }
+  const shortcut = nodes.some((n) => n.resourceId === `${MIUI_PERMISSION}:id/permission_group_title` && /pintasan ke Layar utama|home screen shortcut/i.test(n.text));
+  if (shortcut) {
+    const deny = nodes.filter((n) => n.clickable && visible(n) && n.resourceId === `${MIUI_PERMISSION}:id/button2` && /^(Tolak|Deny|Reject)\b/i.test(n.text.trim()));
+    if (deny.length === 1) return { node: deny[0], what: 'home screen shortcut request', system: true };
+  }
+  return null;
+}
+
+/**
+ * "Posting video secara publik?" [Posting Sekarang] [Batalkan]: TikTok's confirmation on an account's
+ * first public post. Pressing "Posting Sekarang" IS the publish action already approved; the button is
+ * returned only for that exact dialog.
+ */
+export function publicPostConfirm(nodes: UiNode[]): UiNode | null {
+  if (!nodes.some((n) => visible(n) && /^(Posting (video|foto|postingan) secara publik\?|Post (video|photo)s? publicly\?)$/i.test(n.text.trim()))) return null;
+  const now = nodes.filter((n) => n.clickable && visible(n) && /^(Posting Sekarang|Post now)$/i.test(n.text.trim()));
+  return now.length === 1 ? now[0] : null;
+}
+
 /** Profile grid: 0 for the empty state, the tile count when the whole grid is on screen, else null. */
 export function readGrid(nodes: UiNode[], screenHeight: number): number | null {
   if (nodes.some((n) => visible(n) && (isText(n, T.emptyGrid) || ID('upload_work').test(n.resourceId)))) return 0;
@@ -287,6 +320,8 @@ export function readGrid(nodes: UiNode[], screenHeight: number): number | null {
 export class TikTokPostAdapter implements InstagramUiAdapter {
   private tabs: { profile?: { x: number; y: number }; home?: { x: number; y: number } } = {};
   galleryGranted: string[] = [];
+  /** Prompts answered during this session (refusals / closes only), for the job evidence. */
+  dismissed: string[] = [];
 
   constructor(private readonly transport: TikTokUiTransport, private readonly pauseMs = 1500,
     private readonly random: () => number = Math.random) {}
@@ -375,6 +410,7 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
         await delay(this.pauseMs * 2);
         continue;
       }
+      if (await this.dismissPrompt(nodes)) { await delay(this.pauseMs * 1.5); continue; }
       const kind = classifyTikTokPostScreen(nodes);
       if (kind === 'OWN_PROFILE') {
         this.rememberTabs(nodes);
@@ -392,15 +428,27 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
         await this.tapPoint(nodes, tab.center.x, tab.center.y);
       } else if (kind === 'POST' || kind === 'EDITOR' || kind === 'PICKER' || kind === 'ALBUMS' || kind === 'CAMERA') {
         throw new InstagramScreenExpectationError(`TikTok composer is open (${kind}); expected the profile`);
-      } else if (optionalSheetClose(nodes)) {
-        // e.g. "Tambah nomor telepon" after a switch: close it, never fill it in.
-        const close = optionalSheetClose(nodes)!;
-        await this.tapPoint(nodes, close.center.x, close.center.y);
       } else if (waits++ < 3) { await delay(this.pauseMs * 2); continue; }
       else throw new InstagramScreenExpectationError('Unrecognised TikTok screen; review the phone');
       await delay(this.pauseMs * 1.5);
     }
     throw new InstagramScreenExpectationError('Could not reach the TikTok profile');
+  }
+
+  /** Answer a known prompt with its refusal / close control. True when one was answered. */
+  private async dismissPrompt(nodes: UiNode[]): Promise<boolean> {
+    const prompt = promptDismissal(nodes);
+    if (!prompt) return false;
+    if (prompt.system) {
+      // MIUI's dialog holds the focus, not TikTok: require exactly that dialog in front.
+      const f = await this.transport.focused();
+      if (!f || f.pkg !== MIUI_PERMISSION) return false;
+      await this.transport.tap(prompt.node.center.x, prompt.node.center.y);
+    } else {
+      await this.tapPoint(nodes, prompt.node.center.x, prompt.node.center.y);
+    }
+    this.dismissed.push(prompt.what);
+    return true;
   }
 
   /**
@@ -484,7 +532,11 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
   }
 
   async detectSecurityState(): Promise<InstagramSecurityState> {
-    const nodes = await this.read(3);
+    let nodes = await this.read(3);
+    for (let i = 0; i < 3 && nodes && await this.dismissPrompt(nodes); i++) {
+      await delay(this.pauseMs * 1.5);
+      nodes = await this.read(3);
+    }
     if (!nodes) return 'UNKNOWN';
     const kind = classifyTikTokPostScreen(nodes);
     if (kind === 'LOGIN') return 'LOGIN_REQUIRED';
@@ -727,6 +779,17 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     if (!button) throw new InstagramScreenExpectationError('TikTok Posting button not found; Posting was not pressed');
     // Exactly one press. Never retried: the worker records the boundary before this call.
     await this.tapPoint(nodes, button.center.x, button.center.y);
+    // An account's first public post asks "Posting video secara publik?". "Posting Sekarang" completes the
+    // same approved publish (pressed at most once); "Batalkan" is never touched. Any other screen is left
+    // to the verification, which fails closed.
+    for (let i = 0; i < 5; i++) {
+      await delay(this.pauseMs);
+      const after = await this.read(1);
+      if (!after) continue;
+      const confirm = publicPostConfirm(after);
+      if (confirm) { await this.tapPoint(after, confirm.center.x, confirm.center.y); return; }
+      if (classifyTikTokPostScreen(after) !== 'POST') return;
+    }
   }
 
   // ── after publishing ─────────────────────────────────────────────────────────────────────────
