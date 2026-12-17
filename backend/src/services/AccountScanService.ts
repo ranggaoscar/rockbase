@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { androidRuntime } from './AndroidRuntimeService';
 import { AndroidDeviceLeaseService } from './AndroidDeviceLeaseService';
 import { INSTAGRAM_PACKAGE } from './AndroidIdentityService';
+import { ensureGalleryAccess } from './androidGallery';
 import { parseUsers } from './PhysicalDeviceService';
 import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 import { AdbScanTransport, InstagramAccountScanner, SlotScanResult } from './instagram/InstagramAccountScanner';
@@ -135,9 +136,16 @@ export class AccountScanService {
         const system = igSlots.length
           ? await androidRuntime.shell(serial, ['dumpsys', 'account']).then(instagramSystemAccounts).catch(() => new Map<number, number>())
           : new Map<number, number>();
+        // Posting picks photos from the gallery: allow it now, well before the first post (Instagram's
+        // first launch right after a grant can show a blank picker preview).
+        const allowGallery = (userId: number, pkg: string) =>
+          ensureGalleryAccess((args) => androidRuntime.shell(serial, args.slice(1), 20000), userId, pkg)
+            .then((granted) => { if (granted.length) console.log(`[AccountScan] ${serial} user ${userId} ${pkg}: gallery access granted (${granted.join(', ')})`); })
+            .catch((error: unknown) => console.warn(`[AccountScan] ${serial} user ${userId} ${pkg}: ${(error as Error).message}`));
         for (const userId of igSlots) {
           await lease.assertOwner();
           progress.step = `Scan Instagram ${slotLabel(userId)}`;
+          await allowGallery(userId, INSTAGRAM_PACKAGE);
           const result: SlotScanResult = { ...(await ig.scanSlot(userId).catch((error: any): SlotScanResult =>
             ({ userId, ok: false, activeUsername: null, usernames: [], reason: error?.message || String(error), steps: [] }))), platform: 'Instagram',
             systemAccounts: system.get(userId) ?? null };
@@ -148,6 +156,7 @@ export class AccountScanService {
         for (const { userId, pkg } of tiktokSlots) {
           await lease.assertOwner();
           progress.step = `Scan TikTok ${slotLabel(userId)}`;
+          await allowGallery(userId, pkg);
           const scanner = new TikTokAccountScanner(new AdbTikTokScanTransport(serial, pkg), 1500, onStep);
           const result: SlotScanResult = await scanner.scanSlot(userId).catch((error: any): SlotScanResult =>
             ({ platform: 'TikTok', userId, ok: false, activeUsername: null, usernames: [], reason: error?.message || String(error), steps: [] }));

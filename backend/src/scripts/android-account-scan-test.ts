@@ -10,6 +10,7 @@ import { parseUiXml, UiNode } from '../services/instagram/AdbInstagramUiAdapter'
 import { classifyScreen, parseSwitcher, InstagramAccountScanner, ScanTransport } from '../services/instagram/InstagramAccountScanner';
 import { instagramSystemAccounts, slotIssue } from '../services/AccountScanService';
 import { swipeArgs, tapArgs } from '../services/androidTouch';
+import { ensureGalleryAccess, grantedFor } from '../services/androidGallery';
 
 const fx = (name: string) => parseUiXml(readFileSync(path.join(__dirname, 'fixtures', 'instagram-458', `${name}.xml`), 'utf8'));
 
@@ -26,6 +27,40 @@ assert.strictEqual(classifyScreen(fx('meta-account-ready')), 'META_READY', 'live
 assert.deepStrictEqual(tapArgs(100.4, 2264.6, () => 0.5), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';', 'input', 'swipe', '100', '2265', '100', '2265', '95']);
 for (const r of [0, 1]) { const ms = Number(tapArgs(1, 1, () => r).at(-1)); assert.ok(ms >= 70 && ms <= 120, 'press stays far below a long press'); }
 assert.deepStrictEqual(swipeArgs(540, 1900, 540, 1000, 600).slice(0, 4), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';']);
+
+// Gallery access: only images/video are granted, only for the slot's own user, and verified afterwards.
+{
+  const dumpsys = (u0: string[], u999: string[]) => ['  Packages:', '    User 0: ceDataInode=1', '      runtime permissions:',
+    ...u0.map((p) => `        ${p}: granted=true, flags=[ USER_SET ]`), '    User 999: ceDataInode=2', '      runtime permissions:',
+    ...u999.map((p) => `        ${p}: granted=true, flags=[ USER_SET ]`), '        android.permission.READ_CONTACTS: granted=false'].join('\n');
+  const IMG = 'android.permission.READ_MEDIA_IMAGES', VID = 'android.permission.READ_MEDIA_VIDEO', CAM = 'android.permission.CAMERA';
+  assert.deepStrictEqual([...grantedFor(dumpsys([IMG, VID], [CAM]), 999)], [CAM]);
+  const fakePhone = (sdk: number, u999: string[], stick = true) => {
+    const calls: string[] = [];
+    const run = async (args: string[]) => {
+      calls.push(args.join(' '));
+      if (args[1] === 'getprop') return `${sdk}\n`;
+      if (args[1] === 'pm' && stick) u999.push(args[6]);
+      return dumpsys([IMG, VID], u999);
+    };
+    return { run, calls };
+  };
+  const a = fakePhone(35, [CAM]);
+  void ensureGalleryAccess(a.run, 999, 'com.instagram.android').then((granted) => {
+    assert.deepStrictEqual(granted, [IMG, VID]);
+    assert.deepStrictEqual(a.calls.filter((c) => c.includes(' pm ')), [
+      `shell pm grant --user 999 com.instagram.android ${IMG}`, `shell pm grant --user 999 com.instagram.android ${VID}`]);
+  });
+  const b = fakePhone(35, [IMG, VID]);
+  void ensureGalleryAccess(b.run, 999, 'com.instagram.android').then((granted) => {
+    assert.deepStrictEqual(granted, []);
+    assert.ok(!b.calls.some((c) => c.includes(' pm ')), 'nothing granted when already allowed');
+  });
+  const old = fakePhone(29, []);
+  void ensureGalleryAccess(old.run, 999, 'com.instagram.android').then((granted) => assert.deepStrictEqual(granted, ['android.permission.READ_EXTERNAL_STORAGE']));
+  void ensureGalleryAccess(fakePhone(35, [], false).run, 999, 'com.instagram.android').then(
+    () => assert.fail('a grant that did not stick must throw'), (e: Error) => assert.match(e.message, /could not be granted/));
+}
 
 // Android's own account records (dumpsys account): per user, unique Instagram ids, other types ignored.
 const dumpsys = [

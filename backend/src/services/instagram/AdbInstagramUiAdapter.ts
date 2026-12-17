@@ -13,6 +13,7 @@ import {
 import { isAdbSerial } from '../androidSerial';
 import { IG_TEXT, isOneOf, parsePostCount, parseTileCreatedAt, tileSelected, toMinutes } from './instagramLocale';
 import { swipeArgs, tapArgs } from '../androidTouch';
+import { ensureGalleryAccess } from '../androidGallery';
 
 export { parseTileCreatedAt } from './instagramLocale';
 
@@ -155,6 +156,8 @@ export interface InstagramUiTransport {
   setAnimationScales?(values: string[]): Promise<void>;
   /** Minutes-since-epoch of a file's modification time on the device, or null when unreadable. */
   fileTimestampMinutes(remotePath: string): Promise<number | null>;
+  /** Optional: grant this slot's Instagram read access to photos/videos when missing; returns what was granted. */
+  ensureGalleryAccess?(): Promise<string[]>;
   /** Optional: whether the soft keyboard is shown and the resource id (without package) of the view it serves. */
   inputTarget?(): Promise<{ shown: boolean; view: string | null }>;
   screenshot(): Promise<Buffer>;
@@ -173,6 +176,10 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   private async run(args: string[], timeout = 20000): Promise<string> {
     const { stdout } = await runFile(sdkAdb(), ['-s', this.serial, ...args], { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
     return String(stdout);
+  }
+
+  async ensureGalleryAccess(): Promise<string[]> {
+    return ensureGalleryAccess((args) => this.run(args), this.userId, INSTAGRAM_PACKAGE);
   }
 
   async launchInstagram(): Promise<void> {
@@ -692,8 +699,18 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     console.info('[RockBase] Instagram rating declined');
     return after;
   }
+
+  /** Gallery permissions granted at the start of this session (empty when already allowed). */
+  galleryGranted: string[] = [];
+
   async beginSession(): Promise<void> {
     this.ratingAllowed = true; this.ratingHandled = false;
+    // Without gallery access Android stops Create with a permission prompt (new Dual app slots).
+    if (this.transport.ensureGalleryAccess) {
+      try { this.galleryGranted = await this.transport.ensureGalleryAccess(); } catch (error) {
+        throw new InstagramScreenExpectationError(`Instagram cannot open the gallery in this slot; allow Photos and videos for Instagram on the phone (${(error as Error).message})`);
+      }
+    }
     if (process.env.PHONE_FREEZE_ANIMATIONS === 'false' || !this.transport.animationScales || !this.transport.setAnimationScales) return;
     const current = await this.transport.animationScales();
     if (current.length !== 3 || current.every((v) => v === '0' || v === '0.0')) return;

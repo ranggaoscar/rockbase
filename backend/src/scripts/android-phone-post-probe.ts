@@ -6,7 +6,10 @@
  * post counter again (must be unchanged). pressShare is never called. Prints one JSON line per step.
  *
  * Usage: ts-node --transpile-only src/scripts/android-phone-post-probe.ts <serial> <image.png|jpg>
- *          [--user 0|999] [--warmup-ms 30000] [--caption "text"] [--expect username]
+ *          [--user 0|999] [--warmup-ms 30000] [--caption "text"] [--expect username] [--switch username]
+ *
+ * --switch makes that account active through the production account switcher first and switches
+ * back to the original account at the end, so the phone is left as it was found.
  */
 import { randomUUID } from 'crypto';
 import { androidMedia } from '../services/AndroidMediaService';
@@ -24,6 +27,8 @@ async function main() {
   const warmupMs = Number(arg('--warmup-ms', '30000'));
   const caption = arg('--caption', 'Rehearsal only - this draft is discarded.\nRockBase phone test');
   const expect = arg('--expect', '');
+  const switchTo = arg('--switch', '').replace(/^@/, '').toLowerCase();
+  let original: string | null = null;
   const jobId = randomUUID(); // staging requires a job-shaped id; the image must sit in backend/uploads
   const adapter = new AdbInstagramUiAdapter(serial, undefined, userId);
   const started = Date.now();
@@ -41,11 +46,18 @@ async function main() {
   let staged: { remote: string } | null = null;
   let before: number | null = null;
   try {
-    await step('begin-session', () => adapter.beginSession());
+    await step('begin-session', async () => { await adapter.beginSession(); return { galleryGranted: adapter.galleryGranted }; });
     staged = await step('stage', () => androidMedia.stage(serial, jobId, image));
     await step('foreground', () => adapter.ensureInstagramForeground());
     await step('security', () => adapter.detectSecurityState());
-    const who = await step('identity', () => adapter.readActiveUsername());
+    let who = await step('identity', () => adapter.readActiveUsername());
+    if (switchTo && who !== switchTo) {
+      original = who;
+      const ok = await step('switch-account', () => adapter.switchAccount(switchTo));
+      if (!ok) throw new Error(`@${switchTo} is not in this slot's account switcher`);
+      who = await step('identity-after-switch', () => adapter.readActiveUsername());
+      if (who !== switchTo) throw new Error(`switch landed on @${who}, expected @${switchTo}`);
+    }
     if (expect && who !== expect) throw new Error(`active account is @${who}, expected @${expect}`);
     await step('feed-scroll', () => adapter.browseFeed({ durationMs: warmupMs }));
     await step('security-after-scroll', () => adapter.detectSecurityState());
@@ -61,6 +73,7 @@ async function main() {
     const after = await step('post-count-after', () => adapter.readPostCount()).catch(() => null);
     if (before !== null && after !== null && after !== before) console.log(JSON.stringify({ step: 'ALERT', error: `post count changed ${before} → ${after}` }));
     if (staged) await step('cleanup', () => androidMedia.cleanup(serial, jobId, staged!.remote)).catch(() => undefined);
+    if (original) await step('switch-back', () => adapter.switchAccount(original!)).catch(() => undefined);
     await step('end-session', () => adapter.endSession()).catch(() => undefined);
     console.log(JSON.stringify({ step: 'total', ms: Date.now() - started }));
   }
