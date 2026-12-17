@@ -11,7 +11,7 @@ import assert from 'assert';
 import { readFileSync } from 'fs';
 import * as path from 'path';
 import { parseUiXml, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
-import { classifyTikTokScreen, guardTap, ownHandle, parseTikTokSwitcher, switcherOpener, TikTokAccountScanner, TikTokScanTransport } from '../services/tiktok/TikTokAccountScanner';
+import { classifyTikTokScreen, guardTap, ownHandle, parseTikTokSwitcher, switcherOpener, switcherRetryPoint, TikTokAccountScanner, TikTokScanTransport } from '../services/tiktok/TikTokAccountScanner';
 
 const fx = (name: string) => parseUiXml(readFileSync(path.join(__dirname, 'fixtures', 'tiktok-48', `${name}.xml`), 'utf8'));
 const profile = fx('own-profile');
@@ -29,6 +29,18 @@ const badge = fx('own-profile-badge');
 assert.strictEqual(classifyTikTokScreen(badge), 'OWN_PROFILE');
 assert.deepStrictEqual(switcherOpener(badge)!.bounds, { x1: 374, y1: 280, x2: 527, y2: 385 }, 'badge dropdown is the opener');
 assert.strictEqual(switcherOpener(badge)!.text, '10');
+// Live variant (17 Dec): no dropdown; name + unread badge are one button that opens the switcher. Tap its badge end.
+const nameOpener = fx('own-profile-name-opener');
+assert.strictEqual(classifyTikTokScreen(nameOpener), 'OWN_PROFILE');
+assert.strictEqual(ownHandle(nameOpener)?.username, 'tt.hotel');
+const byName = switcherOpener(nameOpener)!;
+assert.deepStrictEqual(byName.bounds, { x1: 44, y1: 260, x2: 674, y2: 359 }, 'name button is the opener when no dropdown exists');
+assert.deepStrictEqual([byName.center.x, byName.center.y], [90, 310], 'first tap on the name text (48.2.3 ignores the badge)');
+assert.deepStrictEqual(switcherRetryPoint(byName), { x: 634, y: 310 }, 'retry at the badge end (48.0.4 opened there)');
+const s6n = parseTikTokSwitcher(fx('switcher-6-name-opener'));
+assert.deepStrictEqual(s6n.usernames, ['tt.hotel', 'tt.india', 'tt.juliet', 'tt.kilo', 'tt.lima', 'tt.mike2025']);
+assert.ok(s6n.active === 'tt.hotel' && s6n.close);
+for (const row of s6n.rows) assert.throws(() => guardTap(fx('switcher-6-name-opener'), row.center.x, row.center.y), /Refused tap/);
 const notOwn = profile.map((n) => (n.contentDesc === 'Profil' ? { ...n, selected: false } : n.text === 'Profil' ? { ...n, selected: false } : n));
 assert.strictEqual(classifyTikTokScreen(notOwn), 'MAIN', 'another tab is not the own profile');
 const login = [{ ...profile[0], text: 'Masuk ke TikTok', contentDesc: '', clickable: false }];
@@ -108,6 +120,29 @@ class Replay implements TikTokScanTransport {
   assert.ok(long.swipes[0][1] - long.swipes[0][2] >= 500, 'scroll distance far beyond the touch slop');
   assert.deepStrictEqual(long.taps, [center(opener), center(s7.close!)]);
   console.log('PASS long list: scroll swipe until "Tambah akun", no row tap');
+
+  // Second phone (TikTok 48.2.3, English): the first opener tap is swallowed; the retry opens 7 accounts.
+  const enProfile = fx('own-profile-en'), en7 = fx('switcher-7-en');
+  assert.strictEqual(classifyTikTokScreen(enProfile), 'OWN_PROFILE');
+  assert.strictEqual(classifyTikTokScreen(en7), 'SWITCHER');
+  const enOpener = switcherOpener(enProfile)!;
+  assert.deepStrictEqual([enOpener.center.x, enOpener.center.y], [90, 335], 'name text start (name + badge in one button)');
+  const en = new Replay([enProfile, enProfile, en7, enProfile]);
+  const ren = await new TikTokAccountScanner(en, 0).scanSlot(0);
+  assert.ok(ren.ok && ren.reason === null, ren.reason ?? '');
+  assert.deepStrictEqual(ren.usernames, ['tt.november', 'tt.oscar', 'tt.papa', 'tt.quebec', 'tt.romeo', 'tt.sierra3', 'tt.tango']);
+  assert.strictEqual(en.taps.length, 3, 'name, one retry, Close');
+  assert.deepStrictEqual(en.taps[1], [205, 335], 'retry at the badge end');
+  assert.ok(en.taps.every(([, y]) => y < 700), 'no tap reaches an account row');
+  // Slow cold start: unknown (blank) screens are waited on, then a normal scan.
+  const blank = [{ ...profile[0], text: '', contentDesc: '', clickable: false, resourceId: 'android:id/content' }];
+  const slow = new Replay([blank, blank, profile, sheets[6], profile]);
+  const rsl = await new TikTokAccountScanner(slow, 0).scanSlot(0);
+  assert.ok(rsl.ok && rsl.usernames.length === 6 && slow.taps.length === 2, rsl.reason ?? '');
+  const never = new Replay([blank]);
+  const rn = await new TikTokAccountScanner(never, 0).scanSlot(0);
+  assert.ok(!rn.ok && /Unrecognised/.test(rn.reason!) && never.taps.length === 0, 'an unknown screen still fails closed after 3 waits');
+  console.log('PASS second phone: English 48.2.3, swallowed first tap retried once, 7 accounts; slow start waited, unknown still fails closed');
 
   // Fail closed.
   const signedOut = new Replay([login]);

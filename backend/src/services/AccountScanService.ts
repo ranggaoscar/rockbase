@@ -58,6 +58,32 @@ let sharedScanService: AccountScanService | null = null;
 export const slotLabel = (userId: number) => (userId === 0 ? 'Utama' : userId === 999 ? 'Dual app' : `User ${userId}`);
 const scanLabel = (slot: SlotScanResult) => `${slot.platform ?? 'Instagram'} ${slotLabel(slot.userId)}`;
 
+/**
+ * Instagram accounts Android records per user (`dumpsys account`, type www.instagram.com; the names
+ * are numeric Instagram ids). Read-only and independent of the app's screens, so it exposes a scan
+ * that read far fewer accounts than the phone has. TikTok keeps one record per app, so it is not used.
+ */
+export function instagramSystemAccounts(dump: string): Map<number, number> {
+  const ids = new Map<number, Set<string>>();
+  let user: number | null = null;
+  for (const line of dump.split(/\r?\n/)) {
+    const u = /^\s*User UserInfo\{(\d+):/.exec(line);
+    if (u) { user = Number(u[1]); continue; }
+    const a = /Account \{name=([^,]*), type=www\.instagram\.com\}/.exec(line);
+    if (a && user !== null) { if (!ids.has(user)) ids.set(user, new Set()); ids.get(user)!.add(a[1]); }
+  }
+  return new Map([...ids].map(([k, v]) => [k, v.size]));
+}
+
+/** Plain-language reason for an incomplete slot, with Android's own count when it shows the gap. */
+export function slotIssue(slot: SlotScanResult): string {
+  const reason = slot.reason || 'Gagal dibaca';
+  const known = slot.systemAccounts ?? 0;
+  if ((slot.platform ?? 'Instagram') === 'Instagram' && known > slot.usernames.length)
+    return `baru ${slot.usernames.length} akun terbaca, Android mencatat hingga ${known} akun Instagram di slot ini (${reason})`;
+  return reason;
+}
+
 export class AccountScanService {
   /** Shared instance: scan progress lives in memory, so every route must use the same service. */
   static shared(prisma: PrismaClient): AccountScanService {
@@ -106,11 +132,15 @@ export class AccountScanService {
         if (!igSlots.length && !tiktokSlots.length && !progress.slots.length) throw new Error('Instagram or TikTok is not installed on this phone');
         const onStep = (step: string) => { progress.step = step; };
         const ig = new InstagramAccountScanner(new AdbScanTransport(serial), 1500, onStep);
+        const system = igSlots.length
+          ? await androidRuntime.shell(serial, ['dumpsys', 'account']).then(instagramSystemAccounts).catch(() => new Map<number, number>())
+          : new Map<number, number>();
         for (const userId of igSlots) {
           await lease.assertOwner();
           progress.step = `Scan Instagram ${slotLabel(userId)}`;
           const result: SlotScanResult = { ...(await ig.scanSlot(userId).catch((error: any): SlotScanResult =>
-            ({ userId, ok: false, activeUsername: null, usernames: [], reason: error?.message || String(error), steps: [] }))), platform: 'Instagram' };
+            ({ userId, ok: false, activeUsername: null, usernames: [], reason: error?.message || String(error), steps: [] }))), platform: 'Instagram',
+            systemAccounts: system.get(userId) ?? null };
           await lease.assertOwner();
           progress.slots.push(result);
           if (result.ok) await this.persist(deviceId, 'Instagram', result);
@@ -126,7 +156,7 @@ export class AccountScanService {
           if (result.ok) await this.persist(deviceId, 'TikTok', result);
         }
         const issues = progress.slots.filter(slot => !slot.ok || slot.reason);
-        if (issues.length) progress.error = issues.map(slot => `${scanLabel(slot)}: ${slot.reason || 'Gagal dibaca'}`).join('; ');
+        if (issues.length) progress.error = issues.map(slot => `${scanLabel(slot)}: ${slotIssue(slot)}`).join('; ');
         else await this.prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: new Date() } });
       } catch (error: any) {
         progress.error = error?.message || String(error);

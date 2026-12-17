@@ -55,17 +55,36 @@ export function ownHandle(nodes: UiNode[]): { username: string; node: UiNode } |
 }
 
 /**
- * The control that opens "Beralih akun": the clickable at the right end of the name row, directly
- * above the @handle (the name button itself opens name editing instead). It is blank, or shows the
- * unread badge of the other accounts ("10", "99+").
+ * The control that opens "Beralih akun". Two TikTok 48 layouts exist:
+ *  - a separate dropdown at the right end of the name row, directly above the @handle (blank, or the
+ *    other accounts' unread badge "10", "99+"); there the name button opens name editing instead;
+ *  - no dropdown: the name and the unread badge are ONE button (text = name + badge digits) and tapping
+ *    it opens the switcher. Live 17 Dec: on TikTok 48.0.4 a tap at the badge end opened it; on 48.2.3
+ *    the badge ignored taps and only the name text worked. So the name text start is tapped first and
+ *    the badge end is the one retry (see `switcherRetryPoint`).
+ * The separate dropdown always wins when present.
  */
 export function switcherOpener(nodes: UiNode[]): UiNode | null {
   const handle = ownHandle(nodes);
   if (!handle) return null;
   const top = handle.node.bounds.y1;
-  const candidates = nodes.filter((n) => n.clickable && visible(n) && (!label(n) || /^\d{1,3}\+?$/.test(label(n)))
-    && n.bounds.y2 <= top + 12 && n.bounds.y1 >= top - 220 && n.bounds.x1 > handle.node.bounds.x1 && n.bounds.x2 - n.bounds.x1 < 220);
-  return candidates.sort((a, b) => b.bounds.x1 - a.bounds.x1)[0] ?? null;
+  const nameRow = (n: UiNode) => n.clickable && visible(n) && n.bounds.y2 <= top + 12 && n.bounds.y1 >= top - 220;
+  const dropdown = nodes.filter((n) => nameRow(n) && (!label(n) || /^\d{1,3}\+?$/.test(label(n)))
+    && n.bounds.x1 > handle.node.bounds.x1 && n.bounds.x2 - n.bounds.x1 < 220).sort((a, b) => b.bounds.x1 - a.bounds.x1)[0];
+  if (dropdown) return dropdown;
+  // The display name is free text: match the button by position (left-aligned, right above the @handle).
+  const name = nodes.filter((n) => nameRow(n) && n.text.trim() && !HANDLE_RE.test(n.text.trim()) && Math.abs(n.bounds.x1 - handle.node.bounds.x1) <= 12)
+    .sort((a, b) => b.bounds.y2 - a.bounds.y2)[0];
+  if (!name) return null;
+  // Tap point: the start of the name text (left edge + 46 px, inside even a 2-letter name).
+  const x = Math.min(name.bounds.x2 - 1, name.bounds.x1 + 46);
+  return { ...name, center: { x, y: name.center.y } };
+}
+
+/** Second tap point when the first opener tap did not open the list: the badge end of a name button. */
+export function switcherRetryPoint(opener: UiNode): { x: number; y: number } {
+  if (!opener.text.trim()) return opener.center;
+  return { x: Math.max(opener.bounds.x1 + 1, opener.bounds.x2 - 40), y: opener.center.y };
 }
 
 export interface TikTokSwitcher { usernames: string[]; active: string | null; reachedEnd: boolean; rows: UiNode[]; close: UiNode | null }
@@ -175,8 +194,8 @@ export class TikTokAccountScanner {
     // Reach the own profile: at most 6 moves, never a tap on an unrecognised control.
     let nodes: UiNode[] | null = null;
     let screen: TikTokScreen = 'UNKNOWN';
-    let blind = 0, backs = 0;
-    for (let attempt = 0; attempt < 6; attempt++) {
+    let blind = 0, backs = 0, waits = 0;
+    for (let attempt = 0; attempt < 9; attempt++) {
       nodes = await this.read();
       if (!nodes) {
         // For You feed / a playing video. One Back leaves a video; then tap the Profile tab by position.
@@ -199,10 +218,11 @@ export class TikTokAccountScanner {
       } else if (screen === 'MAIN') {
         const tab = nodes.find((n) => n.clickable && PROFILE_TAB.test(n.contentDesc.trim()))!;
         step('Buka tab Profil'); await this.tapNode(nodes, tab);
-      } else return fail('Unrecognised TikTok screen; review the phone');
+      } else if (waits < 3) { waits++; step('Menunggu TikTok selesai terbuka'); await sleep(this.pauseMs * 2); continue; }
+      else return fail('Unrecognised TikTok screen; review the phone');
       await sleep(this.pauseMs);
     }
-    if (screen !== 'OWN_PROFILE' || !nodes) return fail('Could not reach the TikTok profile within 6 steps');
+    if (screen !== 'OWN_PROFILE' || !nodes) return fail('Could not reach the TikTok profile within 9 steps');
 
     const handle = ownHandle(nodes)!;
     step(`Akun aktif: @${handle.username}`);
@@ -212,12 +232,26 @@ export class TikTokAccountScanner {
     step('Buka daftar akun');
     await this.tapNode(nodes, opener);
     await sleep(this.pauseMs * 1.5);
+    // One retry while the profile is still showing: the first tap after the profile appears can be
+    // swallowed, and on some versions only one part of the name button reacts.
+    let opened = await this.read();
+    if (opened && classifyTikTokScreen(opened) === 'OWN_PROFILE') {
+      step('Buka daftar akun (ulang)');
+      const p = switcherRetryPoint(opener);
+      guardTap(opened, p.x, p.y);
+      await this.transport.tap(p.x, p.y);
+      await sleep(this.pauseMs * 1.5);
+      opened = await this.read();
+    }
     const found: string[] = [];
     let active: string | null = null, reachedEnd = false, stagnant = 0, last: UiNode[] | null = null;
     for (let page = 0; page < 10; page++) {
-      const sheet = await this.read();
+      const sheet = page ? await this.read() : opened;
       if (!sheet || classifyTikTokScreen(sheet) !== 'SWITCHER') {
-        if (!page) return result({ ok: true, activeUsername: handle.username, usernames: [handle.username], reason: 'Account list did not open; only the active account was read' });
+        if (!page) {
+          if (sheet && classifyTikTokScreen(sheet) !== 'OWN_PROFILE') { step('Kembali ke profil'); await this.transport.back(); }
+          return result({ ok: true, activeUsername: handle.username, usernames: [handle.username], reason: 'Account list did not open; only the active account was read' });
+        }
         break;
       }
       last = sheet;

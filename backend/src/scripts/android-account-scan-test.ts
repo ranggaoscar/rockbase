@@ -8,6 +8,7 @@ import { readFileSync } from 'fs';
 import * as path from 'path';
 import { parseUiXml, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { classifyScreen, parseSwitcher, InstagramAccountScanner, ScanTransport } from '../services/instagram/InstagramAccountScanner';
+import { instagramSystemAccounts, slotIssue } from '../services/AccountScanService';
 
 const fx = (name: string) => parseUiXml(readFileSync(path.join(__dirname, 'fixtures', 'instagram-458', `${name}.xml`), 'utf8'));
 
@@ -18,6 +19,17 @@ assert.strictEqual(classifyScreen(fx('own-profile-u999')), 'OWN_PROFILE');
 assert.strictEqual(classifyScreen(fx('promo-u999')), 'PROMO');
 assert.strictEqual(classifyScreen(fx('main-u999')), 'MAIN');
 for (const s of ['switcher-top-u0', 'switcher-end-u0', 'switcher-top-u999', 'switcher-end-u999']) assert.strictEqual(classifyScreen(fx(s)), 'SWITCHER', s);
+assert.strictEqual(classifyScreen(fx('meta-account-ready')), 'META_READY', 'live "Akun Meta Anda sudah siap" notice');
+
+// Android's own account records (dumpsys account): per user, unique Instagram ids, other types ignored.
+const dumpsys = [
+  'Accounts: 3', '  User UserInfo{0:Owner:13}:', '    Account {name=1001, type=www.instagram.com}', '    Account {name=1002, type=www.instagram.com}',
+  '    Account {name=1001, type=www.instagram.com}', '    Account {name=x@y.z, type=com.google}', '    Account {name=Tt, type=com.ss.android.ugc.trill}',
+  '  User UserInfo{999:XSpace:800010}:', '    Account {name=2001, type=www.instagram.com}'].join('\r\n');
+assert.deepStrictEqual([...instagramSystemAccounts(dumpsys)], [[0, 2], [999, 1]]);
+assert.match(slotIssue({ platform: 'Instagram', userId: 0, ok: true, activeUsername: 'a', usernames: ['a'], reason: 'Account list not confirmed', steps: [], systemAccounts: 41 }),
+  /baru 1 akun terbaca, Android mencatat hingga 41 akun Instagram/);
+assert.strictEqual(slotIssue({ platform: 'Instagram', userId: 0, ok: false, activeUsername: null, usernames: [], reason: 'x', steps: [], systemAccounts: null }), 'x');
 
 // 2. Switcher parsing: usernames only (no "Tutup", no counters), end marker detected.
 const top0 = parseSwitcher(fx('switcher-top-u0'));
@@ -66,6 +78,30 @@ class Replay implements ScanTransport {
   const occluded = await new InstagramAccountScanner(overlay, 0).scanSlot(0);
   assert.equal(occluded.ok, false, 'a blocked switcher is not a single-account inventory');
   assert.strictEqual(stuck.backs, 2);
+
+  // Second phone: the first title tap is swallowed (profile still showing) → exactly one more tap.
+  const swallowed = new Replay([fx('own-profile-u0'), fx('own-profile-u0'), fx('switcher-top-u0'), fx('switcher-end-u0'), fx('own-profile-u0')], 0);
+  const rsw = await new InstagramAccountScanner(swallowed, 0).scanSlot(0);
+  assert.ok(rsw.ok && rsw.reason === null && rsw.usernames.length === 10, rsw.reason ?? '');
+  assert.strictEqual(swallowed.taps.length, 2, 'title tapped twice, nothing else');
+  // Dual app cold start: blank screens are waited on (bounded), then a normal scan.
+  const blankIg = [{ ...fx('own-profile-u0')[0], text: '', contentDesc: '', resourceId: 'android:id/content', clickable: false }];
+  const cold = new Replay([blankIg, blankIg, fx('own-profile-u999'), fx('switcher-top-u999'), fx('switcher-end-u999'), fx('own-profile-u999')], 999);
+  const rc = await new InstagramAccountScanner(cold, 0).scanSlot(999);
+  assert.ok(rc.ok && rc.usernames.length === 10, rc.reason ?? '');
+  const neverIg = new Replay([blankIg], 0);
+  const rni = await new InstagramAccountScanner(neverIg, 0).scanSlot(0);
+  assert.ok(!rni.ok && /Unrecognised/.test(rni.reason!) && neverIg.taps.length === 0, 'unknown screen still fails closed after 3 waits');
+
+  // "Akun Meta Anda sudah siap" in front: one Back, never "Tinjau akun"; then a normal scan.
+  const meta = new Replay([fx('meta-account-ready'), fx('own-profile-u999'), fx('switcher-top-u999'), fx('switcher-end-u999'), fx('own-profile-u999')], 999);
+  const rm = await new InstagramAccountScanner(meta, 0).scanSlot(999);
+  assert.ok(rm.ok && rm.usernames.length === 10, rm.reason ?? '');
+  assert.strictEqual(meta.backs, 2, 'one Back for the notice, one for the sheet');
+  assert.ok(meta.taps.every((p) => p.y < 1900), 'never taps "Tinjau akun" at the bottom');
+  const metaStuck = new Replay([fx('meta-account-ready')], 999);
+  const rms = await new InstagramAccountScanner(metaStuck, 0).scanSlot(999);
+  assert.ok(!rms.ok && metaStuck.backs === 1 && metaStuck.taps.length === 0, 'a notice that ignores Back fails closed after one try');
 
   // 4. Wrong app in front → fail closed, no taps.
   const wrong = new Replay([fx('own-profile-u0')], 0);
