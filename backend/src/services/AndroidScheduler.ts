@@ -10,6 +10,8 @@ import { AdbInstagramUiAdapter } from './instagram/AdbInstagramUiAdapter';
 import { heldForManualPost, MANUAL_REVIEW_RESULTS, reconcilePending, reconcileState } from './instagram/PublishReconcile';
 import { resolveActiveWindow } from '../config/pacing';
 import { InstagramAndroidWorker, InstagramJobOutcome } from './instagram/InstagramAndroidWorker';
+import { TikTokPostAdapter } from './tiktok/TikTokPostAdapter';
+import { AccountScanService } from './AccountScanService';
 
 export const androidIdleGraceMinutes = () => {
   const value = Number(process.env.ANDROID_IDLE_GRACE_MINUTES ?? 30);
@@ -17,12 +19,39 @@ export const androidIdleGraceMinutes = () => {
   return value;
 };
 
+/** Hours an account scan stays valid before a phone's next post (0 = never scan automatically). */
+export const androidAccountScanMaxAgeHours = () => {
+  const value = Number(process.env.ANDROID_ACCOUNT_SCAN_MAX_AGE_HOURS ?? 6);
+  if (!Number.isFinite(value) || value < 0 || value > 168) throw new Error('ANDROID_ACCOUNT_SCAN_MAX_AGE_HOURS must be 0–168');
+  return value;
+};
+
+/** What the scheduler needs from the account scan (AccountScanService in production). */
+export interface PrePostAccountScan {
+  status(deviceId: string): { state: 'running' | 'done' | 'failed'; startedAt: string } | null;
+  start(deviceId: string, requestedBy: string): Promise<unknown>;
+}
+
+/**
+ * Before a phone's first post of the window, re-read which accounts are logged in on it, so accounts an
+ * admin added or removed by hand are known before anything is posted. One attempt per window: a failed or
+ * partial scan does not block posting (every post still verifies the account on the phone itself).
+ */
+export function accountScanDecision(input: { lastScanAt: Date | null; scan: { state: string; startedAt: string } | null; now: number; maxAgeHours: number }):
+  'fresh' | 'scanning' | 'start' | 'attempted' {
+  const maxAge = input.maxAgeHours * 3_600_000;
+  if (!maxAge || (input.lastScanAt && input.now - input.lastScanAt.getTime() < maxAge)) return 'fresh';
+  if (input.scan?.state === 'running') return 'scanning';
+  if (input.scan && input.now - Date.parse(input.scan.startedAt) < maxAge) return 'attempted';
+  return 'start';
+}
+
 export type AndroidOutcome = { status: 'COMPLETED' | 'WAITING' | 'SKIPPED' | 'FAILED' | 'AMBIGUOUS' | 'NEEDS_ATTENTION' | 'READY_FOR_REAL_POST'; reason?: string; result?: Record<string, unknown>;
   /** WAITING only: earliest moment worth re-checking (the queue sleeps until then, capped). */
   retryAt?: Date };
 
 export interface InstagramRunner { run(jobId: string): Promise<InstagramJobOutcome>; reconcile?(jobId: string): Promise<InstagramJobOutcome>; }
-export type InstagramRunnerFactory = (serial: string, androidUserId?: number) => InstagramRunner;
+export type InstagramRunnerFactory = (serial: string, androidUserId?: number, platform?: string) => InstagramRunner;
 
 /**
  * Read-only confirmation that a prepared Share screen still exists on the device. Implementations
@@ -37,11 +66,15 @@ type DeviceController = Pick<typeof androidDevices, 'start' | 'stop' | 'refresh'
 type Runtime = Pick<typeof androidRuntime, 'resolveSerial' | 'health' | 'screenshot' | 'connected'>;
 
 export class AndroidScheduler {
+  /** Set on the production scheduler only; tests and tools without it never scan. */
+  accountScans: PrePostAccountScan | null = null;
   private leases: AndroidDeviceLeaseService;
   private readonly preparedStates: AndroidPreparedStateService;
   constructor(private readonly prisma: PrismaClient, private readonly devices: DeviceController = androidDevices,
     private readonly runtime: Runtime = androidRuntime, leases?: AndroidDeviceLeaseService,
-    private readonly instagramFactory: InstagramRunnerFactory = (serial, androidUserId = 0) => new InstagramAndroidWorker(prisma, new AdbInstagramUiAdapter(serial, undefined, androidUserId), serial),
+    // One worker (identity, single Share boundary, daily limit, verification) for both apps; only the UI adapter differs.
+    private readonly instagramFactory: InstagramRunnerFactory = (serial, androidUserId = 0, platform = 'Instagram') => new InstagramAndroidWorker(prisma,
+      platform === 'TikTok' ? TikTokPostAdapter.forDevice(serial, androidUserId) : new AdbInstagramUiAdapter(serial, undefined, androidUserId), serial),
     preparedStates?: AndroidPreparedStateService,
     // Optional DI: pass null to disable on-device validation (e.g. hermetic tests).
     private readonly preparedValidatorFactory: PreparedValidatorFactory | null = (serial) => new AdbInstagramUiAdapter(serial)) {
@@ -94,7 +127,7 @@ export class AndroidScheduler {
       return { status: 'SKIPPED', reason };
     }
     // A complete scan may have lost this exact profile since the job was queued.
-    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId,
+    if (social && await this.prisma.androidAppAccount.count({ where: { deviceId: job.deviceId, platform: account.platform,
       androidUserId: account.androidUserId ?? 0, username: account.username.toLowerCase(), missingSince: { not: null } } })) {
       const reason = `@${account.username} tidak terlihat saat scan. Periksa sesi di HP. Posting dilewati.`;
       await this.prisma.androidJob.updateMany({ where: { id: jobId, status: 'QUEUED', publishBoundaryAt: null },
@@ -126,6 +159,24 @@ export class AndroidScheduler {
       // from the screen that is waiting for a publish decision. The job waits instead of failing.
       const hold = await this.preparedHold(job.deviceId);
       if (hold) return this.wait(jobId, `Device is holding a prepared post until ${hold.until.toISOString()}; publish approval or hold expiry required`, hold.until);
+    }
+    if (phonePost && this.accountScans) {
+      // Runs only once the post is due (after the pacing gate), under the scan's own device lease.
+      // After the scan this job runs again from the top, so a profile that disappeared is skipped above.
+      const decision = accountScanDecision({ lastScanAt: job.device.lastAccountScanAt, scan: this.accountScans.status(job.deviceId),
+        now: Date.now(), maxAgeHours: androidAccountScanMaxAgeHours() });
+      const soon = new Date(Date.now() + 20_000);
+      if (decision === 'scanning') return this.wait(jobId, 'Checking which accounts are on this phone before posting', soon);
+      if (decision === 'start') {
+        const started = await this.accountScans.start(job.deviceId, `scheduler:${jobId}`).then(() => true, (error: Error) => {
+          this.activity(jobId, account.workspaceId, account.id, 'account-scan', 'not-started', { reason: error?.message || String(error) });
+          return false;
+        });
+        if (started) {
+          this.activity(jobId, account.workspaceId, account.id, 'account-scan', 'started', { reason: 'before the first post of the window' });
+          return this.wait(jobId, 'Checking which accounts are on this phone before posting', soon);
+        }
+      }
     }
     const lease = await this.leases.acquire(job.deviceId, jobId);
     if (!lease) return this.wait(jobId, 'Device leased or needs operator attention');
@@ -201,7 +252,7 @@ export class AndroidScheduler {
         }
         // The Instagram worker owns its statuses (READY_TO_PUBLISH / PUBLISHING / final) and the
         // Share boundary; the scheduler only guarantees exclusive lease + a claimed BUSY device.
-        const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0).run(jobId);
+        const outcome = await this.instagramFactory(serial, (account as { androidUserId?: number | null }).androidUserId ?? 0, account.platform).run(jobId);
         if (phonePost && outcome.deviceAttention) {
           await this.prisma.androidDevice.updateMany({ where: { id: job.deviceId, leaseOwner: lease.ownerId, leaseJobId: jobId, status: 'BUSY' },
             data: { status: 'ATTENTION', lastError: outcome.deviceAttention } });
@@ -286,7 +337,7 @@ export class AndroidScheduler {
           restoreScreen = await phoneScreenOff.start(serial);
         } catch (e: any) { return later(10, `Screen Off: ${e.message}`); }
       }
-      const runner = this.instagramFactory(serial, job.account.androidUserId ?? 0);
+      const runner = this.instagramFactory(serial, job.account.androidUserId ?? 0, job.account.platform);
       if (!runner.reconcile) return { status: 'SKIPPED', reason: 'This runner cannot re-check publications' };
       const outcome = await runner.reconcile(jobId);
       this.activity(jobId, job.account.workspaceId, job.account.id, 'reconcile', outcome.status.toLowerCase(), { reason: outcome.reason ?? null });
@@ -493,4 +544,7 @@ export class AndroidScheduler {
   }
 }
 
-export const androidScheduler = new AndroidScheduler(new PrismaClient());
+const schedulerPrisma = new PrismaClient();
+export const androidScheduler = new AndroidScheduler(schedulerPrisma);
+// Same in-memory scan progress as the routes (shared instance), so a manual scan is seen as running.
+androidScheduler.accountScans = AccountScanService.shared(schedulerPrisma);

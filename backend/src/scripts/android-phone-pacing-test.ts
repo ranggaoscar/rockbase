@@ -16,8 +16,8 @@ import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PrismaClient } from '@prisma/client';
-import { AndroidScheduler } from '../services/AndroidScheduler';
-import { decidePacing, gapForJob, MIN_POST_SPACING_MS, PHONE_PACES, planPhoneQueue, wibDayStart } from '../services/PhonePostPacing';
+import { accountScanDecision, AndroidScheduler } from '../services/AndroidScheduler';
+import { decidePacing, gapForJob, MIN_POST_SPACING_MS, orderPhoneQueue, parseBatchOrder, PHONE_PACES, planPhoneQueue, wibDayStart } from '../services/PhonePostPacing';
 import { InstagramAndroidWorker } from '../services/instagram/InstagramAndroidWorker';
 import { InstagramPublishExpectation, InstagramSecurityState, InstagramUiAdapter } from '../services/instagram/InstagramUiAdapter';
 
@@ -27,15 +27,15 @@ const wib = (hh: number, mm = 0, day = 15) => new Date(Date.UTC(2026, 11, day, h
 const seq = (values: number[]) => { let i = 0; return () => values[i++ % values.length]; };
 
 function pureTests() {
-  // cepat: 10 posts from 09:00 WIB → every step is the 4 min session estimate + a 1–3 min pause.
+  // cepat: 10 posts from 09:00 WIB → every step is the 4 min session estimate + a 20–60 s pause.
   const plan = planPhoneQueue(10, { pace: 'cepat', start: wib(9), random: seq([0, 0.5, 1, 0.25, 0.75]) });
   assert.equal(plan.length, 10);
   for (let i = 1; i < plan.length; i++) {
     const step = plan[i].getTime() - plan[i - 1].getTime();
-    assert.ok(step >= 5 * MIN && step <= 7 * MIN, `cepat step ${step / MIN} min`);
+    assert.ok(step >= 4 * MIN + 20_000 && step <= 5 * MIN, `cepat step ${step / MIN} min`);
   }
   const span = (plan[9].getTime() - plan[0].getTime()) / MIN;
-  assert.ok(span >= 45 && span <= 63, `10 accounts span ${span} min (≈1 hour)`);
+  assert.ok(span >= 38 && span <= 46, `10 accounts span ${span} min (≈ 45 min)`);
   const normal = planPhoneQueue(18, { pace: 'normal', start: wib(9), random: () => 0.5 });
   assert.ok((normal[17].getTime() - normal[0].getTime()) / MIN <= 3.5 * 60, '18 accounts on normal fit in ~3 hours');
 
@@ -47,7 +47,23 @@ function pureTests() {
     assert.ok(hour >= 8 && hour < 22, `planned ${at.toISOString()} inside 08–22 WIB`);
   }
   assert.ok(late[late.length - 1] >= wib(8, 0, 16), 'the rest of a late batch moves to tomorrow morning');
-  console.log('PASS plan: cepat ≈ 5–7 min per account, 10 accounts ≈ 1 h, active hours respected, evening spill to next morning');
+  console.log('PASS plan: cepat ≈ 4.5–5 min per account, 10 accounts ≈ 45 min, active hours respected, evening spill to next morning');
+
+  // Queue order per phone: 'slot' groups accounts by app slot (IG main → IG Dual → TikTok), random inside.
+  assert.equal(parseBatchOrder('slot'), 'slot'); assert.equal(parseBatchOrder('random'), 'random'); assert.equal(parseBatchOrder('anything'), null);
+  const mixed = [
+    { id: 'tt1', platform: 'TikTok', androidUserId: 0 }, { id: 'ig1', platform: 'Instagram', androidUserId: 0 },
+    { id: 'dual1', platform: 'Instagram', androidUserId: 999 }, { id: 'ig2', platform: 'Instagram', androidUserId: 0 },
+    { id: 'tt2', platform: 'TikTok', androidUserId: 0 }, { id: 'dual2', platform: 'Instagram', androidUserId: 999 },
+  ];
+  const before = mixed.map(x => x.id).join(',');
+  const grouped = orderPhoneQueue(mixed, 'slot', seq([0.1, 0.9, 0.3])).map(x => x.id);
+  assert.equal(mixed.map(x => x.id).join(','), before, 'the input list is not mutated');
+  assert.deepEqual([...grouped.slice(0, 2)].sort(), ['ig1', 'ig2'], 'Instagram main app first');
+  assert.deepEqual([...grouped.slice(2, 4)].sort(), ['dual1', 'dual2'], 'then the Instagram Dual app');
+  assert.deepEqual([...grouped.slice(4)].sort(), ['tt1', 'tt2'], 'then TikTok');
+  assert.deepEqual([...orderPhoneQueue(mixed, 'random', seq([0.5, 0.25])).map(x => x.id)].sort(), ['dual1', 'dual2', 'ig1', 'ig2', 'tt1', 'tt2'], 'random keeps every account');
+  console.log('PASS slot order: grouped IG main → IG Dual → TikTok, shuffled only inside each group');
 
   const pace = PHONE_PACES.cepat;
   const base = { jobId: 'job-a', pace, notBefore: null, lastSessionEndAt: null, lastPublishAt: null, accountPostsToday: 0 };
@@ -67,6 +83,19 @@ function pureTests() {
   assert.ok(spacing.action === 'wait' && spacing.until.getTime() === wib(10).getTime() - MIN + MIN_POST_SPACING_MS, 'hard floor between two posts from one phone');
   assert.equal(wibDayStart(wib(0, 30)).getTime(), wib(0, 0).getTime(), 'WIB day boundary is 00:00 WIB');
   console.log('PASS gate: active hours, scheduled slot, 1/day limit, stable per-job pause, 4-minute floor between posts');
+
+  // Account scan before a phone's first post of the window (accounts added/removed by hand).
+  const t = wib(8).getTime();
+  const H = 3_600_000;
+  const decide = (lastScanAt: Date | null, scan: { state: string; startedAt: string } | null, maxAgeHours = 6) => accountScanDecision({ lastScanAt, scan, now: t, maxAgeHours });
+  assert.equal(decide(null, null), 'start', 'never scanned: scan first');
+  assert.equal(decide(new Date(t - 7 * H), null), 'start', 'yesterday\'s scan is stale');
+  assert.equal(decide(new Date(t - 1 * H), null), 'fresh');
+  assert.equal(decide(null, { state: 'running', startedAt: new Date(t - 30_000).toISOString() }), 'scanning');
+  assert.equal(decide(null, { state: 'failed', startedAt: new Date(t - 10 * MIN).toISOString() }), 'attempted', 'a failed scan does not loop or block posting');
+  assert.equal(decide(null, { state: 'failed', startedAt: new Date(t - 7 * H).toISOString() }), 'start', 'next window tries again');
+  assert.equal(decide(null, null, 0), 'fresh', '0 hours turns the scan off');
+  console.log('PASS account scan gate: stale/never → scan, running → wait, one attempt per window, can be turned off');
 }
 
 // ── DB-backed: scheduler gate + worker session ──
@@ -140,6 +169,42 @@ async function schedulerTests() {
   await scheduler.run(unpaced.id).catch(() => undefined);
   assert.ok(calls.includes('resolveSerial'), 'an unpaced job goes straight to the device path');
   console.log(`PASS scheduler: future slot waits with retryAt, second attempt today skipped, pause after previous account (${inWindow ? 'in' : 'outside'} active hours), unpaced jobs still respect the cap`);
+
+  // Physical phone, stale inventory: scan once (scan's own lease), wait, then a removed profile is skipped.
+  await prisma.androidAppAccount.deleteMany({});
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { kind: 'PHYSICAL', lastAccountScanAt: null, status: 'READY', lastError: null, leaseOwner: null, leaseJobId: null, leaseExpiresAt: null } });
+  const scanCalls: string[] = [];
+  let scanState: { state: 'running' | 'done' | 'failed'; startedAt: string } | null = null;
+  scheduler.accountScans = {
+    status: () => scanState,
+    start: async (id: string, by: string) => { scanCalls.push(`${id}:${by}`); scanState = { state: 'running', startedAt: new Date().toISOString() }; },
+  };
+  const e = await account('pace_e');
+  const scanFirst = await job(e.id, 'scan-first');
+  const before = calls.length;
+  const first = await scheduler.run(scanFirst.id);
+  assert.equal(first.status, 'WAITING');
+  assert.match(first.reason || '', /Checking which accounts/);
+  assert.equal(scanCalls.length, 1);
+  assert.equal((await scheduler.run(scanFirst.id)).status, 'WAITING', 'still scanning: wait, no second scan');
+  assert.equal(scanCalls.length, 1);
+  assert.equal(calls.length, before, 'no device work while the scan runs');
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: new Date() } });
+  scanState = { state: 'done', startedAt: scanState!.startedAt };
+  await prisma.androidAppAccount.create({ data: { deviceId, platform: 'Instagram', androidUserId: 0, username: 'pace_e', missingSince: new Date() } });
+  const gone = await scheduler.run(scanFirst.id);
+  assert.equal(gone.status, 'SKIPPED');
+  assert.equal((await prisma.androidJob.findUnique({ where: { id: scanFirst.id } }))!.verificationResult, 'ACCOUNT_MISSING', 'removed by hand: skipped, never posted');
+  // A scan that could not start (phone busy) does not block: the normal path (lease wait) takes over.
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: null, status: 'READY', lastError: null } });
+  scanState = null;
+  scheduler.accountScans = { status: () => null, start: async () => { throw new Error('Phone is busy with another job or the operator'); } };
+  const f = await account('pace_f');
+  const busy = await job(f.id, 'scan-busy');
+  await scheduler.run(busy.id).catch(() => undefined);
+  assert.ok(calls.length > before, 'scan refused: the job continues on its normal path');
+  scheduler.accountScans = null;
+  console.log('PASS pre-post account scan: one scan per stale phone, wait while running, removed profile skipped, busy phone not blocked');
 }
 
 class SessionAdapter implements InstagramUiAdapter {

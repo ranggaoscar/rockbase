@@ -170,7 +170,7 @@ export const androidDevices = {
       // Identity and expected-app defects are real device state, so an explicit operator force cannot
       // clear them: force only clears a transient attention/error once the device is healthy again.
       const fitness = await deviceFitness(device, serial, Boolean(serial && ready));
-      const logout = /^\[IG_(?:LOGOUT|REEL):(\d+)\] /.exec(device.lastError || '');
+      const logout = /^\[IG_(?:LOGOUT|REEL|CHECKPOINT):(\d+)\] /.exec(device.lastError || '');
       if (clearAttention && (logout || expectedLogoutHold !== undefined)) {
         if (!logout || expectedLogoutHold !== device.lastError || device.kind !== 'PHYSICAL'
           || device.status !== 'ATTENTION' || device.leaseOwner || !serial || !ready || !fitness.guestVerified || fitness.appReason) {

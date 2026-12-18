@@ -75,12 +75,12 @@ async function main() {
   await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'LOGIN_REQUIRED' } });
   await prisma.androidAppAccount.updateMany({ where: { deviceId: phone.id, username: created.username }, data: { missingSince: new Date() } });
   const review = await AccountScanService.shared(prisma).inventory(phone.id);
-  assert.deepEqual(review.loginRequired, [{ id: created.id, username: created.username, userId: 999 }]);
+  assert.deepEqual(review.loginRequired, [{ id: created.id, username: created.username, userId: 999, platform: 'Instagram' }]);
   assert.deepEqual((await AccountScanService.shared(prisma).inventory(other.id)).loginRequired, []);
   assert.deepEqual(review.checkSession, []);
   await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'HEALTHY' } });
   assert.deepEqual((await AccountScanService.shared(prisma).inventory(phone.id)).checkSession,
-    [{ id: created.id, username: created.username, userId: 999 }]);
+    [{ id: created.id, username: created.username, userId: 999, platform: 'Instagram' }]);
   await prisma.socialAccount.update({ where: { id: created.id }, data: { androidHealth: 'LOGIN_REQUIRED' } });
   await prisma.androidAppAccount.updateMany({ where: { deviceId: phone.id, username: created.username }, data: { missingSince: null } });
   await mapping.map(phone.id, [created.username], 'test');
@@ -92,6 +92,52 @@ async function main() {
   const back = await prisma.socialAccount.findUniqueOrThrow({ where: { id: browser.id } });
   assert.ok(back.executionEngine === 'chromium' && back.homeDeviceId === null && back.cookies === 'enc-cookie');
 
+  // TikTok next to Instagram on the same phone. Same username = two RockBase accounts; legacy "Tiktok" spelling maps.
+  const scanSvc = AccountScanService.shared(prisma);
+  const legacyTikTok = await prisma.socialAccount.create({ data: { username: 'nu.stone', platform: 'Tiktok', workspaceId: ws.id, status: 'active', cookies: 'tt-cookie' } as any });
+  const igRowsBefore = await prisma.androidAppAccount.count({ where: { deviceId: phone.id, platform: 'Instagram' } });
+  await scanSvc.persist(phone.id, 'TikTok', { platform: 'TikTok', userId: 0, ok: true, activeUsername: 'nu.stone', usernames: ['nu.stone', 'arnoldkawat', 'tt_new'], reason: null, steps: [] });
+  assert.equal(await prisma.androidAppAccount.count({ where: { deviceId: phone.id, platform: 'Instagram' } }), igRowsBefore, 'TikTok scan leaves Instagram rows alone');
+  const tt = await mapping.map(phone.id, 'all', 'test', { platform: 'TikTok' });
+  const ttBy = Object.fromEntries(tt.map((o) => [o.username, o]));
+  assert.ok(tt.every((o) => o.platform === 'TikTok'), 'platform filter maps TikTok rows only');
+  assert.equal(ttBy['nu.stone'].result, 'mapped'); assert.equal(ttBy['nu.stone'].accountId, legacyTikTok.id);
+  assert.equal(ttBy.tt_new.result, 'created');
+  assert.equal(ttBy.arnoldkawat.result, 'created', 'TikTok @arnoldkawat is not the Instagram @Arnoldkawat');
+  const ttArnold = await prisma.socialAccount.findUniqueOrThrow({ where: { id: ttBy.arnoldkawat.accountId! } });
+  assert.ok(ttArnold.platform === 'TikTok' && ttArnold.executionEngine === 'android' && ttArnold.homeDeviceId === phone.id && ttArnold.androidUserId === 0);
+  assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: browser.id } })).executionEngine, 'chromium', 'Instagram account untouched');
+  assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: legacyTikTok.id } })).cookies, 'tt-cookie');
+  // No platform: a username seen on both platforms maps on both.
+  const bothPlatforms = await mapping.map(phone.id, ['arnoldkawat'], 'test');
+  assert.deepEqual(bothPlatforms.map((o) => `${o.platform}:${o.result}`).sort(), ['Instagram:mapped', 'TikTok:already']);
+  await assert.rejects(mapping.map(phone.id, ['arnoldkawat'], 'test', { platform: 'Facebook' }), /Instagram or TikTok/);
+  // Today's posting status per platform.
+  const stillThere = await prisma.socialAccount.findUniqueOrThrow({ where: { id: both.id } });
+  await prisma.androidJob.create({ data: { accountId: stillThere.id, deviceId: phone.id, type: 'ANDROID_IMAGE_POST', status: 'COMPLETED',
+    verificationResult: 'SUCCESS', publishBoundaryAt: new Date(Date.now() - 60_000), startedAt: new Date(Date.now() - 300_000), finishedAt: new Date() } });
+  await prisma.androidJob.create({ data: { accountId: ttBy.tt_new.accountId!, deviceId: phone.id, type: 'ANDROID_IMAGE_POST', status: 'QUEUED',
+    notBefore: new Date(Date.now() + 3_600_000) } });
+  const mixed = await scanSvc.inventory(phone.id);
+  const ttSlot = mixed.slots.find((s) => s.platform === 'TikTok' && s.userId === 0)!;
+  assert.deepEqual(ttSlot.accounts.map((a) => a.username), ['nu.stone', 'arnoldkawat', 'tt_new']);
+  assert.equal(ttSlot.accounts.find((a) => a.username === 'tt_new')!.today?.state, 'scheduled');
+  assert.equal(ttSlot.accounts.find((a) => a.username === 'nu.stone')!.today?.state, 'idle');
+  const igStill = mixed.slots.find((s) => s.platform === 'Instagram' && s.userId === 0)!.accounts.find((a) => a.username === 'still_there')!;
+  assert.equal(igStill.today?.state, 'posted');
+  assert.equal(mixed.slots.find((s) => s.platform === 'Instagram')!.accounts.find((a) => a.username === 'tomsikaya')!.today, null, 'not on this phone: no status');
+  assert.deepEqual({ ...mixed.platforms.TikTok, lastScanAt: null }, { detected: 3, connected: 3, postedToday: 0, lastScanAt: null });
+  assert.equal(mixed.platforms.Instagram.postedToday, 1);
+  // A complete TikTok scan without tt_new marks only that TikTok row missing.
+  await scanSvc.persist(phone.id, 'TikTok', { platform: 'TikTok', userId: 0, ok: true, activeUsername: 'nu.stone', usernames: ['nu.stone', 'arnoldkawat'], reason: null, steps: [] });
+  const gone = await prisma.androidAppAccount.findMany({ where: { deviceId: phone.id, username: { in: ['tt_new', 'arnoldkawat'] } } });
+  assert.deepEqual(gone.map((g) => `${g.platform}:${g.username}:${Boolean(g.missingSince)}`).sort(), ['Instagram:arnoldkawat:false', 'TikTok:arnoldkawat:false', 'TikTok:tt_new:true']);
+  // Unmap one platform only.
+  const unTt = await mapping.unmap(phone.id, ['arnoldkawat'], 'test', { platform: 'TikTok' });
+  assert.deepEqual(unTt.map((o) => `${o.platform}:${o.result}`), ['TikTok:mapped']);
+  assert.equal((await prisma.socialAccount.findUniqueOrThrow({ where: { id: browser.id } })).homeDeviceId, phone.id, 'Instagram mapping kept');
+  console.log('PASS TikTok inventory: per-platform rows, same username = separate accounts, legacy spelling, today status, per-platform missing + unmap');
+
   // Partial scans must keep unseen accounts, release the lease and not advance last full scan.
   const saved = { resolveSerial: androidRuntime.resolveSerial, shell: androidRuntime.shell, packageInstalled: androidRuntime.packageInstalled };
   const adapter = AdbInstagramUiAdapter.prototype;
@@ -101,7 +147,7 @@ async function main() {
   try {
     androidRuntime.resolveSerial = async () => 'test0001';
     androidRuntime.shell = async () => 'UserInfo{0:Primary:13} running\nUserInfo{999:Clone:11} running';
-    androidRuntime.packageInstalled = async () => true;
+    androidRuntime.packageInstalled = async (_serial: string, pkg: string) => pkg === 'com.instagram.android';
     adapter.beginSession = async () => {};
     adapter.endSession = async () => { restored = true; };
     InstagramAccountScanner.prototype.scanSlot = async userId => {
@@ -109,6 +155,7 @@ async function main() {
       return { userId, ok: true, activeUsername: 'arnoldkawat', usernames: ['arnoldkawat'], reason: 'Incomplete', steps: [] };
     };
     const scan = AccountScanService.shared(prisma);
+    const beforeScan = await scan.inventory(phone.id);
     await scan.start(phone.id, 'test');
     for (let tries = 0; tries < 100 && scan.status(phone.id)?.state === 'running'; tries++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.equal(scan.status(phone.id)?.state, 'failed');
@@ -117,8 +164,8 @@ async function main() {
     assert.ok(restored);
     await assert.rejects(mapping.map(phone.id, 'all', 'test'), /scan/i);
     const after = await scan.inventory(phone.id);
-    assert.equal(after.total, inv.total);
-    assert.equal(after.lastScanAt, inv.lastScanAt);
+    assert.equal(after.total, beforeScan.total);
+    assert.equal(after.lastScanAt, beforeScan.lastScanAt);
     assert.equal((await prisma.androidDevice.findUniqueOrThrow({ where: { id: phone.id } })).leaseOwner, null);
     console.log('PASS partial scan retains previous inventory and releases session + lease');
   } finally {

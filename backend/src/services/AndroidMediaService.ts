@@ -19,14 +19,21 @@ export function phoneMediaKind(file: string | null) {
 
 /** Keep the initial phone Reel profile small and deterministic. No URL input or transcoding. */
 async function validateReel(source: string) {
-  let streams;
-  try {
-    const { stdout } = await runFile('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
-      '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height,duration', '-of', 'json', source],
-      { timeout: 10000, windowsHide: true, maxBuffer: 65536 });
-    streams = JSON.parse(stdout).streams as { codec_type: string; codec_name: string; pix_fmt: string; width: number; height: number; duration: string }[];
-  } catch (error: any) {
-    throw new Error(error.code === 'ENOENT' ? 'MP4 requires ffprobe on PATH on this PC' : 'Unreadable Reel MP4');
+  let streams: { codec_type: string; codec_name: string; pix_fmt: string; width: number; height: number; duration: string }[] = [];
+  // One retry: a probe of a good file failed once mid-batch (18 Dec, 140 ms when re-run) and ended the job FAILED.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { stdout } = await runFile('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
+        '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height,duration', '-of', 'json', source],
+        { timeout: 20000, windowsHide: true, maxBuffer: 65536 });
+      streams = JSON.parse(stdout).streams;
+      break;
+    } catch (error: any) {
+      if (error.code === 'ENOENT') throw new Error('MP4 requires ffprobe on PATH on this PC');
+      if (attempt >= 1) throw new Error('Unreadable Reel MP4');
+      console.warn(`[AndroidMedia] ffprobe failed once (${String(error?.message || error).slice(0, 160)}); retrying`);
+      await new Promise((r) => setTimeout(r, 1500));
+    }
   }
   const video = streams.filter(s => s.codec_type === 'video');
   const v = video[0];

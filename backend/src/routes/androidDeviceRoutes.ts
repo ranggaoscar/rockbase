@@ -8,7 +8,7 @@ import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
 import { AccountScanService } from '../services/AccountScanService';
 import { AccountMappingService } from '../services/AccountMappingService';
-import { campaignMonitor, controlCampaign, validCampaignKey } from '../services/PhoneCampaignService';
+import { campaignMonitor, controlCampaign, retryPhonePost, validCampaignKey } from '../services/PhoneCampaignService';
 import { phoneScreenOff } from '../services/PhoneScreenOff';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
@@ -64,6 +64,23 @@ for (const action of ['pause', 'resume'] as const) {
   });
 }
 
+// Operator retry for a post that stopped without crossing Share. The server re-checks the day's
+// guard rails (Share once, kept draft, work in flight, retry cap) before queueing anything.
+router.post('/campaigns/:key/retry/:jobId', async (req, res) => {
+  const key = req.params.key;
+  if (!validCampaignKey(key) || !req.is('application/json') || req.body?.confirm !== 'retry') {
+    res.status(400).json({ error: 'Invalid retry confirmation' }); return;
+  }
+  try {
+    const job = await prisma.androidJob.findUnique({ where: { id: req.params.jobId }, select: { batchId: true, type: true } });
+    if (!job || job.batchId !== `agent-batch:${key}` || job.type !== 'ANDROID_IMAGE_POST') {
+      res.status(404).json({ error: 'Post not found in this campaign' }); return;
+    }
+    const result = await retryPhonePost(prisma, req.params.jobId);
+    res.status(result.code).json(result.body);
+  } catch (error) { failure(res, error); }
+});
+
 router.get('/tooling', async (_req, res) => {
   const tooling = await androidRuntime.tooling();
   const avds = tooling.emulator ? await androidRuntime.listAvds().catch(() => []) : [];
@@ -96,14 +113,16 @@ router.post('/:id/accounts/map', async (req: AuthRequest, res: Response) => {
     const body = req.body || {};
     const usernames = body.all === true ? 'all' : Array.isArray(body.usernames) ? body.usernames.slice(0, 200) : null;
     if (!usernames || (Array.isArray(usernames) && !usernames.length)) { res.status(400).json({ error: 'usernames[] or all:true required' }); return; }
-    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`, { move: body.move === true }) });
+    res.json({ outcomes: await mapping.map(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`, { move: body.move === true,
+      ...(body.platform !== undefined ? { platform: String(body.platform) } : {}) }) });
   } catch (error) { failure(res, error); }
 });
 router.post('/:id/accounts/unmap', async (req: AuthRequest, res: Response) => {
   try {
     const usernames = Array.isArray(req.body?.usernames) ? req.body.usernames.slice(0, 200) : [];
     if (!usernames.length) { res.status(400).json({ error: 'usernames[] required' }); return; }
-    res.json({ outcomes: await mapping.unmap(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`) });
+    res.json({ outcomes: await mapping.unmap(String(req.params.id), usernames, `operator:${req.user?.id || 'local'}`,
+      req.body?.platform !== undefined ? { platform: String(req.body.platform) } : {}) });
   } catch (error) { failure(res, error); }
 });
 router.get('/mirror/status', (_req, res) => { res.json({ sessions: scrcpyMirror.status() }); });

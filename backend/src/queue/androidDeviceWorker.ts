@@ -2,6 +2,7 @@ import { DelayedError, Queue, Worker } from 'bullmq';
 import { PrismaClient } from '@prisma/client';
 import { getRockBaseMode } from '../middleware/runtimeMode';
 import { androidScheduler } from '../services/AndroidScheduler';
+import { autoBatchTick } from '../services/PhoneAutoBatchService';
 import { androidMaxConcurrent } from '../services/AndroidDeviceService';
 import { reconcilePending, reconcileState } from '../services/instagram/PublishReconcile';
 import { logger } from '../services/logger';
@@ -74,7 +75,14 @@ function runSweep(state: SweepState, task: () => Promise<void>) {
 async function maintainDevices(startup: boolean) {
   const recovered = await androidScheduler.reconcile();
   const shutdowns = startup ? 0 : await androidScheduler.sweepIdle();
+  // Keep the queues full on its own: without this every gap between hand-made batches was idle
+  // phone time (measured 18 Dec: 10.2 phone-hours idle, all of it an empty queue).
+  const planned = await autoBatchTick(prisma).catch((error: unknown) => {
+    logger.error('Phone auto batch failed', { error: error instanceof Error ? error.message : String(error) });
+    return null;
+  });
   if (recovered || shutdowns) logger.info('Android scheduler sweep', { recovered, shutdowns });
+  if (planned) logger.info('Phone auto batch', { queued: planned.queued, skipped: planned.skipped.length, message: planned.message });
 }
 
 async function recoverDeliveries() {

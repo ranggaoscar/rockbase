@@ -32,7 +32,7 @@ async function main() {
       writes.push(new URL(req.url()).pathname);
       return route.abort();
     });
-    const open = page.getByRole('button', { name: `Buka layar ${phone}`, exact: true });
+    const open = page.getByRole('button', { name: `Lihat layar ${phone}`, exact: true });
     const focus = page.getByRole('dialog', { name: `Layar ${phone}`, exact: true });
     const frame = async () => {
       await focus.waitFor();

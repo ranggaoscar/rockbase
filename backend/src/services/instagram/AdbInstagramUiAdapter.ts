@@ -12,6 +12,8 @@ import {
 } from './InstagramUiAdapter';
 import { isAdbSerial } from '../androidSerial';
 import { IG_TEXT, isOneOf, parsePostCount, parseTileCreatedAt, tileSelected, toMinutes } from './instagramLocale';
+import { swipeArgs, tapArgs } from '../androidTouch';
+import { ensureGalleryAccess } from '../androidGallery';
 
 export { parseTileCreatedAt } from './instagramLocale';
 
@@ -149,11 +151,15 @@ export interface InstagramUiTransport {
   pressEnter?(): Promise<void>;
   /** Optional: raw RGBA framebuffer, for controls Instagram draws outside the accessibility tree. */
   screenRaw?(): Promise<RawScreen>;
+  /** Optional: cold-restart this slot's Instagram app (force-stop, then launch). */
+  restartInstagram?(): Promise<void>;
   /** Optional: read / write the three global animation scales (window, transition, animator). */
   animationScales?(): Promise<string[]>;
   setAnimationScales?(values: string[]): Promise<void>;
   /** Minutes-since-epoch of a file's modification time on the device, or null when unreadable. */
   fileTimestampMinutes(remotePath: string): Promise<number | null>;
+  /** Optional: grant this slot's Instagram read access to photos/videos when missing; returns what was granted. */
+  ensureGalleryAccess?(): Promise<string[]>;
   /** Optional: whether the soft keyboard is shown and the resource id (without package) of the view it serves. */
   inputTarget?(): Promise<{ shown: boolean; view: string | null }>;
   screenshot(): Promise<Buffer>;
@@ -174,9 +180,20 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
     return String(stdout);
   }
 
+  async ensureGalleryAccess(): Promise<string[]> {
+    return ensureGalleryAccess((args) => this.run(args), this.userId, INSTAGRAM_PACKAGE);
+  }
+
   async launchInstagram(): Promise<void> {
     // launchApp throws when the official app is not installed or does not start.
     await androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, this.userId);
+  }
+
+  async restartInstagram(): Promise<void> {
+    // Cold start: a warm relaunch resumes the same stuck loading skeleton.
+    await this.run(['shell', 'am', 'force-stop', '--user', String(this.userId), INSTAGRAM_PACKAGE]).catch(() => '');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await this.launchInstagram();
   }
 
   async focusedPackage(): Promise<string | null> {
@@ -220,7 +237,7 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   }
 
   async tap(x: number, y: number): Promise<void> {
-    await this.run(['shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]);
+    await this.run(['shell', ...tapArgs(x, y)]);
   }
 
   async sendText(value: string): Promise<void> {
@@ -244,7 +261,7 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   }
 
   async swipe(x1: number, y1: number, x2: number, y2: number, durationMs: number): Promise<void> {
-    await this.run(['shell', 'input', 'swipe', ...[x1, y1, x2, y2, durationMs].map((v) => String(Math.round(v)))]);
+    await this.run(['shell', ...swipeArgs(x1, y1, x2, y2, durationMs)]);
   }
 
   async fileTimestampMinutes(remotePath: string): Promise<number | null> {
@@ -268,7 +285,13 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
       const id = field('_id');
       if (!id || !/^\d+$/.test(id) || field('_data') !== `/storage/emulated/0/Pictures/RockBase/${filename}`)
         throw new InstagramScreenExpectationError('MediaStore Reel path mismatch');
-      const taken = Number(field('datetaken'));
+      // Android 11+ leaves datetaken NULL for a video without a creation time (RockBase strips all metadata,
+      // GPS included). MediaStore then dates it by the file (HP-7D73, Android 15, 18 Dec); Android 10 filled
+      // datetaken from the file itself. Same clock either way, so fall back to date_modified / date_added.
+      const takenField = field('datetaken');
+      const fileSeconds = Number(field('date_modified') ?? field('date_added'));
+      const taken = takenField && /^\d+$/.test(takenField) && Number(takenField) > 0 ? Number(takenField)
+        : Number.isSafeInteger(fileSeconds) && fileSeconds > 1e9 ? fileSeconds * 1000 : NaN;
       if (field('_size') !== size || !Number.isSafeInteger(taken) || taken < 1e12) continue;
       const start = Math.floor(taken / 60000) * 60;
       const local = await this.run(['shell', `date -d @${start} "+%F %R"`]);
@@ -287,6 +310,70 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
 }
 
 export interface RawScreen { width: number; height: number; rgba: Buffer }
+
+/**
+ * Own-profile username and the control that opens the account switcher. Two Instagram 458 layouts:
+ *  - classic: action_bar_title holds the username and opens the switcher;
+ *  - prominent name (rolling out per account; live 18 Dec on HP-1 Dual app): no action_bar_title, the display
+ *    name is a large button with a chevron (opens the switcher) and the line right below it
+ *    (profile_header_full_name_above_vanity) holds the username.
+ * Anything else (both, neither, duplicates, misplaced line, not a username) is null: never guessed.
+ */
+export function profileIdentity(nodes: UiNode[]): { username: string; opener: UiNode; displayName: string | null; layout: 'classic' | 'prominent' } | null {
+  const shown = (n: UiNode) => n.bounds.x2 > n.bounds.x1 && n.bounds.y2 > n.bounds.y1;
+  const pick = (id: string) => nodes.filter(n => n.resourceId === `com.instagram.android:id/${id}` && shown(n));
+  const titles = pick('action_bar_title');
+  const names = pick('profile_header_prominent_name');
+  const valid = (v: string) => /^[A-Za-z0-9._]{1,30}$/.test(v) ? v : null;
+  if (titles.length === 1 && !names.length) {
+    const username = valid((titles[0].text || titles[0].contentDesc).replace(/^@/, '').trim());
+    if (!username) return null;
+    const full = pick('profile_header_full_name_above_vanity');
+    return { username, opener: titles[0], displayName: full.length === 1 ? full[0].text.trim() || null : null, layout: 'classic' };
+  }
+  if (titles.length || names.length !== 1 || pick('profile_header_prominent_name_chevron').length !== 1) return null;
+  const lines = pick('profile_header_full_name_above_vanity');
+  const name = names[0];
+  if (lines.length !== 1 || !name.clickable) return null;
+  const line = lines[0];
+  if (line.bounds.y1 < name.bounds.y2 || line.bounds.y1 - name.bounds.y2 > 120 || Math.abs(line.bounds.x1 - name.bounds.x1) > 12) return null;
+  const username = valid(line.text.replace(/^@/, '').trim());
+  return username ? { username, opener: name, displayName: name.text.trim() || null, layout: 'prominent' } : null;
+}
+
+/**
+ * Instagram's human-verification wall ("Konfirmasikan bahwa Anda adalah manusia untuk menggunakan akun Anda,
+ * <username>", ChallengeActivity, live 18 Dec on HP-7D73). Returns the username it names, or null.
+ * RockBase never taps through it: a person must finish it on the phone.
+ */
+export function humanCheckSubject(nodes: UiNode[]): string | null {
+  for (const n of nodes) {
+    const m = /^(?:Konfirmasikan bahwa Anda adalah manusia untuk menggunakan akun Anda|Confirm (?:that )?you(?:'|\u2019)?re (?:a )?human to use your account),\s*@?([A-Za-z0-9._]{1,30})\.?$/i
+      .exec((n.text || n.contentDesc).replace(/\s+/g, ' ').trim());
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/**
+ * System dialog "Izinkan Instagram merekam audio?" over the Reel editor (live 18 Dec, HP-7D73 Dual app, a slot
+ * where Instagram never had the microphone). Denying it leaves Instagram's own "allow camera and microphone"
+ * sheet over the editor (no way forward), and allowing changes the phone's permissions: neither is RockBase's
+ * call. Recognised only, so the job stops with a clear message.
+ */
+export function recordAudioPrompt(nodes: UiNode[]): boolean {
+  const shown = (n: UiNode) => n.bounds.x2 > n.bounds.x1 && n.bounds.y2 > n.bounds.y1;
+  const text = (n: UiNode) => (n.text || n.contentDesc).replace(/\s+/g, ' ').trim();
+  return nodes.some(n => shown(n) && /^(Izinkan Instagram merekam audio\?|Allow Instagram to record audio\?)$/i.test(text(n)))
+    || nodes.some(n => shown(n) && /^Izinkan Instagram Mengakses Kamera dan Mikrofon Anda$/i.test(text(n)));
+}
+
+/** "Akun Meta Anda sudah siap" sheet over the feed (only button: Tinjau akun). One Back closes it (live 18 Dec, HP-1). */
+export function metaReadySheet(nodes: UiNode[]): boolean {
+  const label = (n: UiNode) => (n.text || n.contentDesc).trim();
+  return nodes.some(n => /^(Akun Meta Anda sudah siap|Your Meta account is ready)$/i.test(label(n)))
+    && nodes.some(n => n.clickable && /^(Tinjau akun|Review account)$/i.test(label(n)));
+}
 
 /** Only the exact secondary action on the observed optional setup dialog. */
 export function setupDecline(nodes: UiNode[]): UiNode | null {
@@ -326,6 +413,25 @@ function profileOverlay({ width, height, rgba }: RawScreen): 'clear' | 'unknown'
     rgb[pos++] = rgba[i]; rgb[pos++] = rgba[i+1]; rgb[pos++] = rgba[i+2];
   }
   return createHash('sha256').update(rgb).digest('hex') === 'b543a0569df47936de45bc1f8ea98e49ab06928779505b6830256ae415b490b3' ? 'setup' : 'unknown';
+}
+
+/**
+ * A profile header still drawn as the flat grey loading skeleton (observed on the Dual app after
+ * several account switches: RGB 102,102,102 across the whole header while the accessibility tree
+ * already lists the real profile). Different from the dimmed promo sheet: the band 10–26% of the
+ * screen is flat mid-grey across its full width. Never tapped — the app is cold-restarted instead.
+ */
+export function profileSkeleton({ width, height, rgba }: RawScreen): boolean {
+  if (width < 100 || height < 100 || rgba.length !== width * height * 4) return false;
+  let n = 0, flat = 0;
+  for (let y = Math.floor(height * 0.10); y < Math.floor(height * 0.26); y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const i = 4 * (y * width + x), r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+      n++;
+      if (Math.abs(r - g) <= 3 && Math.abs(g - b) <= 3 && r >= 96 && r <= 108) flat++;
+    }
+  }
+  return flat / n >= 0.6;
 }
 
 /** Labels of "not now" buttons on Instagram's own upsell sheets. */
@@ -419,6 +525,28 @@ function darkestSum(screen: RawScreen, box: { x1: number; x2: number; y1: number
 }
 
 /**
+ * Instagram's dark theme (HP-7D73, 18 Dec): near-black background, light-grey placeholder, white typed text.
+ * True when the whole first row of the box is near-black.
+ */
+export function darkBackground(screen: RawScreen, box: { x1: number; x2: number; y1: number }): boolean {
+  const y = Math.max(0, Math.min(screen.height - 1, box.y1));
+  for (let x = Math.max(0, box.x1); x < Math.min(screen.width, box.x2); x += 2) {
+    const i = (y * screen.width + x) * 4;
+    if (screen.rgba[i] + screen.rgba[i + 1] + screen.rgba[i + 2] > 120) return false;
+  }
+  return true;
+}
+
+/** Colour-inverted copy: lets the light-theme ink rules read a dark-theme screen unchanged. */
+export function invertScreen(screen: RawScreen): RawScreen {
+  const rgba = Buffer.alloc(screen.rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 255 - screen.rgba[i]; rgba[i + 1] = 255 - screen.rgba[i + 1]; rgba[i + 2] = 255 - screen.rgba[i + 2]; rgba[i + 3] = 255;
+  }
+  return { ...screen, rgba };
+}
+
+/**
  * First short horizontal band of "ink" (non-white pixels) in a column strip, skipping tall bands
  * (an image preview). On the 458 caption screen that band is the "Tambahkan keterangan…" placeholder.
  */
@@ -468,6 +596,10 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private aboutPending = false;
   /** Set before the approved Reel Share tap: from then on the composer is never discarded. */
   private reelShareTapped = false;
+  /** Set once this session selected the staged Reel and typed its caption on the current composer. */
+  private reelComposed = false;
+  /** Username named by the last human-verification wall seen by detectSecurityState. */
+  checkpointSubject: string | null = null;
 
   constructor(private readonly serial: string, transport?: InstagramUiTransport, userId = 0, clock: AdapterClock = realClock) {
     if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial');
@@ -490,15 +622,16 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.openProfileTab(nodes);
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
     }
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    if (!title) throw new InstagramScreenExpectationError('Profile username title not found');
-    if ((title.text || '').trim().toLowerCase() === target) return true;
+    const identity = profileIdentity(nodes);
+    if (!identity) throw new InstagramScreenExpectationError('Profile username title not found');
+    if (identity.username.toLowerCase() === target) return true;
     await this.requireSlotFocus();
-    await this.tapNode(title, 'open account switcher');
+    const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
+    await this.tapAndArrive(nodes, { resourceId: identity.opener.resourceId, text: identity.opener.text }, 'open account switcher', (n) => classifyScreen(n) === 'SWITCHER',
+      (n) => this.isProfileScreen(n), 'Account switcher did not open');
     for (let page = 0; page < 12; page++) {
       await delay(1200);
       const sheet = await this.dump();
-      const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
       if (classifyScreen(sheet) !== 'SWITCHER') throw new InstagramScreenExpectationError('Account switcher did not open');
       await this.requireSlotFocus();
       const lists = sheet.filter(n => n.resourceId.endsWith('recycler_view_container_id')
@@ -518,8 +651,13 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
         await this.tapNode(row, `switch to @${target}`);
         await this.waitForScreen(async (n) => {
           await this.checkSwitchLogout(n, target);
-          return this.isProfileScreen(n)
-            && (this.find(n, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text || '').trim().toLowerCase() === target;
+          // The switch itself can raise Instagram's human-verification wall (18 Dec, HP-7D73).
+          const wall = humanCheckSubject(n);
+          if (wall) {
+            this.checkpointSubject = wall;
+            throw new InstagramSecurityError('CHECKPOINT', `Instagram asks to confirm a human for @${wall}; finish it on the phone`);
+          }
+          return this.isProfileScreen(n) && profileIdentity(n)?.username.toLowerCase() === target;
         }, `switch to @${target} did not complete`);
         await this.requireSlotFocus();
         return true;
@@ -635,8 +773,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (await tr.focusedPackage() !== INSTAGRAM_PACKAGE || !this.isProfileScreen(nodes)
       || nodes.some(n => n.resourceId.includes(':id/igds_headline_') || n.resourceId.endsWith('recycler_view_container_id'))
       || this.isCaptionScreen(nodes) || this.isEditorScreen(nodes) || this.isGalleryScreen(nodes)) return false;
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    const username = title.text.trim().toLowerCase();
+    const username = profileIdentity(nodes)?.username.toLowerCase() ?? '';
     return /^[a-z0-9._]{1,30}$/.test(username) && (!previous || username === previous.toLowerCase())
       && !!tr.screenRaw && profileOverlay(await tr.screenRaw()) === 'clear';
   }
@@ -690,8 +827,18 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     console.info('[RockBase] Instagram rating declined');
     return after;
   }
+
+  /** Gallery permissions granted at the start of this session (empty when already allowed). */
+  galleryGranted: string[] = [];
+
   async beginSession(): Promise<void> {
     this.ratingAllowed = true; this.ratingHandled = false;
+    // Without gallery access Android stops Create with a permission prompt (new Dual app slots).
+    if (this.transport.ensureGalleryAccess) {
+      try { this.galleryGranted = await this.transport.ensureGalleryAccess(); } catch (error) {
+        throw new InstagramScreenExpectationError(`Instagram cannot open the gallery in this slot; allow Photos and videos for Instagram on the phone (${(error as Error).message})`);
+      }
+    }
     if (process.env.PHONE_FREEZE_ANIMATIONS === 'false' || !this.transport.animationScales || !this.transport.setAnimationScales) return;
     const current = await this.transport.animationScales();
     if (current.length !== 3 || current.every((v) => v === '0' || v === '0.0')) return;
@@ -755,6 +902,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       texts.some((t) => t.trim() === 'create new account'),
     ].filter(Boolean).length;
     if (signals >= 2) return 'LOGIN_REQUIRED';
+    this.checkpointSubject = humanCheckSubject(nodes);
+    if (this.checkpointSubject) return 'CHECKPOINT';
     if (this.stagedReel && this.reelClear(nodes)) return 'OK';
     if (this.reelTarget && this.reelAction(nodes, this.reelTarget.mode)?.kind === this.reelTarget.kind) return 'OK';
     if (this.hasKnownSurface(nodes)) return 'OK';
@@ -768,9 +917,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.openProfileTab(nodes);
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
     }
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    const value = (title?.text || title?.contentDesc || '').replace(/^@/, '').trim();
-    return /^[A-Za-z0-9._]{1,30}$/.test(value) ? value : null;
+    return profileIdentity(nodes)?.username ?? null;
   }
 
   /**
@@ -787,7 +934,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       if (onReels(nodes)) throw new InstagramScreenExpectationError('Instagram stayed on the Reels tab; review the phone');
       await this.requireSlotFocus();
     }
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'profile tab'), 'open own profile');
+    await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.profileTab }, 'open own profile', (n) => this.isProfileScreen(n),
+      (n) => this.find(n, { resourceId: INSTAGRAM_ID.profileTab }).length === 1 && !this.isProfileScreen(n), 'own profile did not open');
   }
 
   private async requireSlotFocus(): Promise<void> {
@@ -804,18 +952,15 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open, cannot reach Create Post');
     }
     if (expectedUsername !== undefined) {
-      const title = this.requireOne(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }, 'own profile username');
-      const current = (title.text || title.contentDesc).trim().replace(/^@/, '').toLowerCase();
+      const current = profileIdentity(nodes)?.username.toLowerCase();
       if (!current || current !== expectedUsername.replace(/^@/, '').toLowerCase()) {
         throw new InstagramScreenExpectationError('Instagram profile changed before Create; review the phone');
       }
     }
     await this.requireSlotFocus();
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.createEntry }, 'profile Create control'), 'open the creation sheet');
-    const sheet = await this.waitForScreen(
-      (n) => this.find(n, { contentDesc: IG_TEXT.createNewPost }).length === 1,
-      'the creation sheet did not open',
-    );
+    // A tooltip anchored on Create ("Butuh inspirasi...", live on IG 458) can also swallow the first tap.
+    const sheet = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.createEntry }, 'open the creation sheet',
+      (n) => this.find(n, { contentDesc: IG_TEXT.createNewPost }).length === 1, (n) => this.isProfileScreen(n), 'the creation sheet did not open');
     // Strictly the single-image post row: never a reel / story / live / edit entry.
     await this.tapNode(this.requireOne(sheet, { contentDesc: IG_TEXT.createNewPost }, '"Create new post" row'), 'choose "Create new post"');
     await this.waitForScreen((n) => this.isGalleryScreen(n), 'the gallery picker did not open');
@@ -830,6 +975,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   async selectStagedImage(remotePath: string): Promise<InstagramImageSelection> {
     this.stagedReel = undefined;
+    this.reelComposed = false;
     this.aboutPending = false;
     this.reelShareTapped = false;
     this.reelTarget = undefined;
@@ -905,8 +1051,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       return this.enterReelCaption(lines);
     }
     if (/video/i.test(selected[0].contentDesc)) throw new InstagramScreenExpectationError('Unexpected video in photo picker');
-    await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.galleryNext, text: IG_TEXT.next }, 'gallery Next'), 'picker Next');
-    nodes = await this.waitForScreen((n) => this.isEditorScreen(n), 'the post editor did not open');
+    // Retried only while the picker still shows exactly this one selected image (the tap did nothing).
+    const chosen = selected[0].contentDesc;
+    nodes = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.galleryNext, text: IG_TEXT.next }, 'picker Next', (n) => this.isEditorScreen(n),
+      (n) => this.isGalleryScreen(n) && this.tiles(n).filter((t) => tileSelected(t.contentDesc)).map((t) => t.contentDesc).join('|') === chosen,
+      'the post editor did not open');
     if (this.find(nodes, { resourceId: INSTAGRAM_ID.editorNext }).length === 1) {
       await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.editorNext }, 'editor Next'), 'editor Next');
     } else {
@@ -1051,8 +1200,19 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     const bottom = below.length ? Math.min(...below) : 0;
     if (!bottom || bottom - top < Math.round(h * 0.05)) return;
     window.y2 = Math.min(window.y2, bottom - 4);
+    // Some IG 458 builds (HP-7D73, 18 Dec) expose the field: one EditText caption_input_text_view whose text is
+    // still its placeholder. Use it only when it is the single such field, below the media and above the rows.
+    const fields = nodes.filter(n => shown(n) && n.resourceId.endsWith('/caption_input_text_view'));
+    if (fields.length) {
+      const f = fields[0];
+      return fields.length === 1 && f.clickable && f.enabled && f.bounds.y1 > top && f.bounds.y2 <= bottom
+        && /^(Tulis keterangan|Tambahkan keterangan)[^\n]*(\.\.\.|\u2026)$/.test(f.text.trim())
+        ? { x: Math.round(w * 0.3), y: f.center.y } : undefined;
+    }
     if (nodes.some(n => shown(n) && (n.text || n.contentDesc) && n.bounds.y1 < window.y2 && n.bounds.y2 > window.y1)) return;
     const strip = { x1: Math.round(w * 0.04), x2: Math.round(w * 0.2) };
+    // Dark theme: invert, so grey placeholder stays "grey" and white typed text becomes "black" (refused).
+    if (darkBackground(screen, { x1: strip.x1, x2: Math.round(w * 0.7), y1: window.y1 })) screen = invertScreen(screen);
     const band = findFirstTextBand(screen, { ...strip, ...window });
     if (!band) return;
     const ink = darkestSum(screen, { x1: strip.x1, x2: Math.round(w * 0.7), y1: band.y - Math.ceil(band.height / 2), y2: band.y + Math.ceil(band.height / 2) });
@@ -1073,7 +1233,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   private async enterReelCaption(lines: string[]) {
     // Some IG 458 accounts skip the editor. Never treat the details CTA as editor Next.
-    let nodes = await this.waitForScreen(n => this.reelEditor(n) || this.reelDetails(n), 'Reel editor not recognized');
+    let nodes = await this.waitForScreen(n => {
+      if (recordAudioPrompt(n)) {
+        throw new InstagramScreenExpectationError('Instagram meminta izin mikrofon di slot ini. Izinkan atau tolak manual di HP; RockBase tidak memilih izin.');
+      }
+      return this.reelEditor(n) || this.reelDetails(n);
+    }, 'Reel editor not recognized');
     if (!this.reelDetails(nodes)) {
       await this.reelTap(this.reelNode(nodes, 'clips_right_action_button', 'Berikutnya'), 'Reel editor Next');
       nodes = await this.waitForScreen(n => this.reelDetails(n), 'Reel details not recognized');
@@ -1103,6 +1268,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await this.typeCaptionLines(lines);
     await this.reelTap(this.reelDone(await this.dump()), 'close Reel caption editor');
     await this.waitForScreen(n => this.reelClear(n), 'Reel caption editor still open');
+    // This session selected the staged video and typed the caption on this composer.
+    this.reelComposed = true;
   }
 
   private reelAction(nodes: UiNode[], mode: ReelPublish) {
@@ -1111,7 +1278,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       && node.bounds.x2 > node.bounds.x1 && node.bounds.y2 - node.bounds.y1 >= 40;
     if (this.reelClear(nodes)) {
       const node = this.reelNode(nodes, 'share_button', 'Bagikan');
-      if (node && visible(node) && this.find(nodes, { contentDesc: 'Pratinjau' }).length === 1
+      // Anchor: the preview. Some accounts do not expose it to accessibility even when it is on screen (18 Dec,
+      // HP-1); then only a composer this session built itself (staged video selected, caption typed) qualifies.
+      const previews = this.find(nodes, { contentDesc: 'Pratinjau' }).length;
+      const anchored = previews === 1 || (previews === 0 && this.reelComposed && !!this.reelNode(nodes, 'scroll_view'));
+      if (node && visible(node) && anchored
           && !nodes.some(n => n !== node && n.clickable && /bagikan|share/i.test(n.contentDesc + n.text))) {
         return { kind: 'direct' as const, node };
       }
@@ -1140,6 +1311,17 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     this.reelTarget = undefined;
     let nodes = await this.dump();
     if (!this.reelClear(nodes)) throw new InstagramReelReviewError(false);
+    // A long caption leaves "Reel baru" scrolled down: the preview (the anchor for a direct Share) is off screen
+    // and Compose drops it from the dump (18 Dec, HP-1). Scroll the page back to the top, at most 2 swipes.
+    for (let s = 0; s < 2 && this.transport.swipe && !this.find(nodes, { contentDesc: 'Pratinjau' }).length; s++) {
+      const view = this.reelNode(nodes, 'scroll_view');
+      if (!view || view.bounds.y2 - view.bounds.y1 < 600) break;
+      const x = Math.round((view.bounds.x1 + view.bounds.x2) / 2);
+      await this.transport.swipe(x, view.bounds.y1 + 250, x, view.bounds.y2 - 150, 450);
+      await this.clock.sleep(900);
+      nodes = await this.dump();
+      if (!this.reelClear(nodes)) throw new InstagramReelReviewError(false);
+    }
     const next = this.reelNode(nodes, 'share_button', 'Selanjutnya');
     if (next && !next.text && !nodes.some(n => /bagikan|share/i.test(n.contentDesc + n.text) && n.clickable)) {
       await this.reelTap(next, 'Reel Next');
@@ -1447,7 +1629,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       }
       last = parsePostCount(this.find(nodes, { resourceId: INSTAGRAM_ID.postCountValue })[0]?.text);
       if (last === before + 1) {
-        const owner = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text.trim().toLowerCase();
+        const owner = profileIdentity(nodes)?.username.toLowerCase();
         if (!expected?.username || owner !== expected.username.toLowerCase()) return { published: null, detail: 'Profile identity not confirmed after Share' };
         const captionCheck = await this.newestCaptionMatches(expected?.caption, expected?.username, reel, publishBoundaryAt).catch((e: Error) => `caption check failed: ${e.message}`);
         return { published: captionCheck === 'caption matches' ? true : null, detail: `post count ${before} → ${last}; ${captionCheck}` };
@@ -1477,8 +1659,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (!this.transport.swipe) throw new InstagramScreenExpectationError('feed browsing needs a swipe-capable transport');
     let nodes = await this.dump();
     if (!this.isFeedScreen(nodes)) {
-      await this.tapNode(this.requireOne(nodes, { resourceId: INSTAGRAM_ID.feedTab }, 'Home tab'), 'open the home feed');
-      nodes = await this.waitForScreen((n) => this.isFeedScreen(n), 'the home feed did not open');
+      nodes = await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.feedTab }, 'open the home feed', (n) => this.isFeedScreen(n),
+        (n) => this.isHomeScreen(n) && !this.isFeedScreen(n), 'the home feed did not open');
     }
     const { width: w, height: h } = this.screenSize(nodes);
     const started = this.clock.now();
@@ -1641,11 +1823,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private async newestReelMatches(profile: UiNode[], tile: UiNode, caption: string, username: string, since: Date): Promise<string> {
     const user = username.toLowerCase();
     const squash = (v: string) => v.replace(/\s+/g, ' ').trim().toLowerCase();
-    const names = this.find(profile, { resourceId: INSTAGRAM_ID.profileFullName }).map(n => n.text.trim()).filter(Boolean);
-    const owners = [user, ...(names.length === 1 ? [names[0].toLowerCase()] : [])];
+    const identity = profileIdentity(profile);
+    const owners = [user, ...(identity?.displayName ? [identity.displayName.toLowerCase()] : [])];
     await this.requireSlotFocus();
     if (!this.isProfileScreen(profile) || this.reelVerificationOverlay(profile) || this.reelDetails(profile)
-        || this.find(profile, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text.trim().toLowerCase() !== user
+        || identity?.username.toLowerCase() !== user
         || !owners.some(o => tile.contentDesc.toLowerCase() === `reel dari ${o} di baris 1, kolom 1`)) {
       return 'newest tile is not a confirmed Reel on the expected profile';
     }
@@ -1692,8 +1874,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   private isProfileScreen(nodes: UiNode[]): boolean {
-    return this.find(nodes, { resourceId: INSTAGRAM_ID.profileActionBar }).length === 1
-      && this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }).length === 1;
+    return this.find(nodes, { resourceId: INSTAGRAM_ID.profileActionBar }).length === 1 && profileIdentity(nodes) !== null;
   }
 
   private isGalleryScreen(nodes: UiNode[]): boolean {
@@ -1768,14 +1949,25 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private async dump(): Promise<UiNode[]> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const nodes = await this.readWithRatingGuard();
+      if (metaReadySheet(nodes)) {
+        // Informational; never "Tinjau akun". One Back, then it must be gone.
+        if (attempt || await this.transport.focusedPackage() !== INSTAGRAM_PACKAGE) break;
+        await this.transport.pressBack();
+        await this.clock.sleep(1200);
+        continue;
+      }
       const promo = nodes.some(n => /:id\/igds_(promo_dialog_headline|headline_secondary_action_text_button)$/.test(n.resourceId));
       const decline = promo ? setupDecline(nodes) : null;
       // The legitimate Create menu also dims the underlying profile (whose XML remains visible).
       const createMenu = nodes.some(n => n.resourceId === `${INSTAGRAM_PACKAGE}:id/title_text_view` && /^(Buat|Create)$/.test(n.text))
         && this.find(nodes, { contentDesc: IG_TEXT.createNewPost }).length === 1;
       const profile = !createMenu && this.isProfileScreen(nodes) && !nodes.some(n => n.resourceId.endsWith('recycler_view_container_id'));
-      const visual = !promo && profile && this.transport.screenRaw ? profileOverlay(await this.transport.screenRaw()) : 'clear';
+      const raw = !promo && profile && this.transport.screenRaw ? await this.transport.screenRaw() : null;
+      const visual = raw ? profileOverlay(raw) : 'clear';
       if (!promo && visual === 'clear') return nodes;
+      // A profile header left as the flat grey loading skeleton (Dual app after several account
+      // switches): the accessibility tree is real, the pixels are not. Cold-restart, then read again.
+      if (!promo && raw && !attempt && visual === 'unknown' && profileSkeleton(raw) && await this.restartStuckSkeleton()) continue;
       if (attempt || createMenu || this.isEditorScreen(nodes) || this.isCaptionScreen(nodes) || this.isGalleryScreen(nodes) || (!decline && visual !== 'setup')
           || await this.transport.focusedPackage() !== INSTAGRAM_PACKAGE) break;
       if (decline) await this.tapNode(decline, 'decline optional account setup');
@@ -1787,6 +1979,57 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.clock.sleep(1200);
     }
     throw new InstagramScreenExpectationError('Unconfirmed Instagram overlay; review the phone');
+  }
+
+  private skeletonRestarts = 0;
+
+  /**
+   * The profile header stayed a flat grey loading skeleton (seen on the Dual app after several
+   * account switches). A warm relaunch resumes the same screen; a cold restart cleared it (HP-1,
+   * 18 Dec). Never taps anything; at most twice per adapter instance (one per job).
+   */
+  private async restartStuckSkeleton(): Promise<boolean> {
+    const tr = this.transport;
+    if (!tr.restartInstagram || this.skeletonRestarts >= 2 || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) return false;
+    this.skeletonRestarts++;
+    console.info('[RockBase] profile header is a stuck loading skeleton; cold-restarting Instagram');
+    await tr.restartInstagram();
+    for (let i = 0; i < 8; i++) {
+      if (await tr.focusedPackage() === INSTAGRAM_PACKAGE) { await this.clock.sleep(1500); return true; }
+      await this.clock.sleep(800);
+    }
+    return false;
+  }
+
+  /**
+   * Tap a navigation control and wait for the screen it leads to. Some phones (Redmi 12 / Android 15)
+   * drop touches at random (measured: the same injected tap on Instagram's tab bar worked about half
+   * the time); a dropped touch leaves the screen exactly where it was. Only then — still on `source`,
+   * and the same control still in the same place — is it tapped again, at most 3 taps in total.
+   * Use this only for controls that are harmless to press twice (tabs, Create, the profile title);
+   * never for account rows, tiles, Next or Share.
+   */
+  private async tapAndArrive(
+    nodes: UiNode[], query: NodeQuery,
+    label: string, arrived: (nodes: UiNode[]) => boolean | Promise<boolean>, source: (nodes: UiNode[]) => boolean, failure: string,
+  ): Promise<UiNode[]> {
+    const node = this.requireOne(nodes, query, label);
+    const b = node.bounds;
+    let target = node;
+    for (let tap = 1; ; tap++) {
+      await this.tapNode(target, tap === 1 ? label : `${label} (retry ${tap - 1})`);
+      try { return await this.waitForScreen(arrived, failure, tap === 3 ? 10 : 3); } catch (error) {
+        if (!(error instanceof InstagramScreenExpectationError) || tap === 3) throw error;
+      }
+      const now = await this.dump();
+      if (await arrived(now)) return now;
+      const same = this.find(now, query);
+      if (!source(now) || same.length !== 1 || same[0].bounds.x1 !== b.x1 || same[0].bounds.y1 !== b.y1 || same[0].bounds.x2 !== b.x2 || same[0].bounds.y2 !== b.y2) {
+        throw new InstagramScreenExpectationError(failure);
+      }
+      await this.requireSlotFocus();
+      target = same[0];
+    }
   }
 
   private async waitForScreen(

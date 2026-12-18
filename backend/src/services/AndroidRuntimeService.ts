@@ -9,6 +9,7 @@ const executable = (name: string) => process.platform === 'win32' ? `${name}.exe
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 import { isAdbSerial, isEmulatorSerial, physicalSerialOf } from './androidSerial';
+import { swipeArgs, tapArgs } from './androidTouch';
 export { PHYSICAL_PREFIX, isAdbSerial, isEmulatorSerial, physicalAvdName, physicalSerialOf } from './androidSerial';
 const assertSerial = (serial: string) => { if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial'); };
 const assertUser = (userId: number) => { if (!Number.isSafeInteger(userId) || userId < 0 || userId > 9999) throw new Error('Invalid Android user id'); };
@@ -182,14 +183,14 @@ export class AndroidRuntimeService {
         // Click on a scaled live mirror: x/y are 0..1 of the visible screen.
         const rx = Number(command.x), ry = Number(command.y);
         if (!(rx >= 0 && rx < 1 && ry >= 0 && ry < 1)) throw new Error('Tap position is outside Android display');
-        await adb('input', 'tap', String(Math.floor(rx * width)), String(Math.floor(ry * height)));
+        await adb(...tapArgs(Math.floor(rx * width), Math.floor(ry * height)));
         return;
       }
       const valid = (x: unknown, max: number) => Number.isSafeInteger(x) && (x as number) >= 0 && (x as number) < max;
       if (!valid(command.x, width) || !valid(command.y, height)) throw new Error('Tap position is outside Android display');
-      if (command.action === 'tap') { await adb('input', 'tap', String(command.x), String(command.y)); return; }
+      if (command.action === 'tap') { await adb(...tapArgs(command.x as number, command.y as number)); return; }
       if (!valid(command.x2, width) || !valid(command.y2, height) || !Number.isSafeInteger(command.durationMs) || (command.durationMs as number) < 100 || (command.durationMs as number) > 2000) throw new Error('Invalid swipe coordinates or duration');
-      await adb('input', 'swipe', String(command.x), String(command.y), String(command.x2), String(command.y2), String(command.durationMs));
+      await adb(...swipeArgs(command.x as number, command.y as number, command.x2 as number, command.y2 as number, command.durationMs as number));
       return;
     }
     throw new Error('Unsupported Android control action');

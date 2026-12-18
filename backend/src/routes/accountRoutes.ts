@@ -565,9 +565,9 @@ router.post('/:id/android/verify-identity', async (req: AuthRequest, res: Respon
           data: { androidVerifiedUsername: detected, androidLastVerifiedAt: now, androidHealth: 'HEALTHY', androidHealthReason: null } });
         if (!changed.count) return null;
         if (device.kind === 'PHYSICAL') {
-          const key = { deviceId: device.id, androidUserId: slot, username: detected.toLowerCase() };
-          await tx.androidAppAccount.updateMany({ where: { deviceId: device.id, androidUserId: slot, active: true }, data: { active: false } });
-          await tx.androidAppAccount.upsert({ where: { deviceId_androidUserId_username: key },
+          const key = { deviceId: device.id, androidUserId: slot, platform: 'Instagram', username: detected.toLowerCase() };
+          await tx.androidAppAccount.updateMany({ where: { deviceId: device.id, androidUserId: slot, platform: 'Instagram', active: true }, data: { active: false } });
+          await tx.androidAppAccount.upsert({ where: { deviceId_androidUserId_platform_username: key },
             create: { ...key, active: true }, update: { lastSeenAt: now, missingSince: null, active: true } });
         }
         return tx.socialAccount.findUniqueOrThrow({ where: { id }, select: accountPublicSelect as any });

@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils'
 
 interface Device { id: string; name: string; kind?: string; model?: string | null; status: string; lease?: { ownerId: string } | null }
 interface InvAccount { username: string; missing: boolean; rockbase: null | { engine: string; homeDeviceId: string | null } }
-interface Inventory { slots: { userId: number; accounts: InvAccount[] }[]; lastScanAt: string | null; total: number; scan: { state: string } | null }
+interface Inventory { slots: { platform?: string; userId: number; accounts: InvAccount[] }[]; lastScanAt: string | null; total: number; scan: { state: string } | null }
 
 interface Row { device: Device; inv: Inventory | null }
 
@@ -48,7 +48,8 @@ export default function PhoneDock() {
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {rows === null && <div className="panel h-[132px] animate-pulse rounded-2xl" aria-busy />}
       {rows?.map(({ device, inv }) => {
-        const present = (inv?.slots ?? []).flatMap((s) => s.accounts).filter((a) => !a.missing)
+        // Home (frozen) speaks about Instagram accounts; TikTok lives on the Phones & Accounts page.
+        const present = (inv?.slots ?? []).filter((s) => (s.platform ?? 'Instagram') === 'Instagram').flatMap((s) => s.accounts).filter((a) => !a.missing)
         const ready = present.filter((a) => a.rockbase?.engine === 'android' && a.rockbase.homeDeviceId === device.id).length
         const unmapped = present.length - ready
         const offline = device.status === 'OFFLINE'

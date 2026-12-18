@@ -3,6 +3,7 @@ import { PrismaClient } from '@prisma/client';
 import { androidRuntime, AttachedDevice } from './AndroidRuntimeService';
 import { androidIdentity, INSTAGRAM_PACKAGE } from './AndroidIdentityService';
 import { physicalAvdName, physicalSerialOf } from './androidSerial';
+import { TIKTOK_PACKAGES } from './tiktok/tiktokPackages';
 import { logActivity } from './ActivityLogService';
 
 /**
@@ -19,6 +20,7 @@ export interface AndroidUserSlot {
   name: string;
   running: boolean;
   instagramInstalled: boolean;
+  tiktokInstalled: boolean;
 }
 
 export interface DiscoveredPhone {
@@ -77,7 +79,11 @@ async function describe(device: AttachedDevice, registered: Map<string, { id: st
   const users = parseUsers(await androidRuntime.shell(serial, ['pm', 'list', 'users']).catch(() => ''));
   const slots: AndroidUserSlot[] = [];
   for (const user of users) {
-    slots.push({ ...user, instagramInstalled: await androidRuntime.packageInstalled(serial, INSTAGRAM_PACKAGE, user.userId).catch(() => false) });
+    let tiktokInstalled = false;
+    for (const pkg of TIKTOK_PACKAGES) {
+      if (await androidRuntime.packageInstalled(serial, pkg, user.userId).catch(() => false)) { tiktokInstalled = true; break; }
+    }
+    slots.push({ ...user, instagramInstalled: await androidRuntime.packageInstalled(serial, INSTAGRAM_PACKAGE, user.userId).catch(() => false), tiktokInstalled });
   }
   const net = parseNetwork(await androidRuntime.shell(serial, ['dumpsys', 'connectivity'], 15000).catch(() => ''));
   const battery = await androidRuntime.shell(serial, ['dumpsys', 'battery']).catch(() => '');

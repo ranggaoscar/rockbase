@@ -11,13 +11,15 @@ interface Props {
   onFps?: (frames: number | null) => void
   /** Click on the video, in device-capture pixel coordinates scaled to 0..1. */
   onPoint?: (point: { x: number; y: number }) => void
+  /** Tiny thumbnails: show a quiet pulse instead of status text (the text goes to the tooltip). */
+  compact?: boolean
 }
 
 /**
  * Live, read-only phone screen. Decodes H.264 in the browser (WebCodecs, GPU when available) and
  * only streams while visible, so a grid of phones costs little when most tiles are off-screen.
  */
-export default function PhoneMirror({ deviceId, quality, className, paused, onPoint, onFps }: Props) {
+export default function PhoneMirror({ deviceId, quality, className, paused, onPoint, onFps, compact }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const [visible, setVisible] = useState(true)
@@ -108,12 +110,13 @@ export default function PhoneMirror({ deviceId, quality, className, paused, onPo
   return (
     <div ref={boxRef} className={cn('relative overflow-hidden rounded-md bg-black', className)}>
       <canvas ref={canvasRef} onClick={click} className={cn('block h-full w-full object-contain', onPoint && state === 'live' && 'cursor-crosshair')} />
-      {state !== 'live' && (
-        <div className="absolute inset-0 flex items-center justify-center p-3 text-center text-xs text-white/70">
-          {paused ? 'Paused' : state === 'unsupported' ? 'This browser cannot decode the live stream (WebCodecs missing)'
-            : state === 'ended' ? (/FORBIDDEN|Local Mode|Too many/.test(reason) ? `Stream stopped: ${reason}` : 'Menyambung ulang…') : 'Connecting…'}
-        </div>
-      )}
+      {state !== 'live' && (() => {
+        const text = paused ? 'Paused' : state === 'unsupported' ? 'This browser cannot decode the live stream (WebCodecs missing)'
+          : state === 'ended' ? (/FORBIDDEN|Local Mode|Too many/.test(reason) ? `Stream stopped: ${reason}` : 'Menyambung ulang…') : 'Connecting…'
+        return compact
+          ? <div className="absolute inset-0 flex items-center justify-center" title={text}><span className="h-1.5 w-1.5 rounded-full bg-white/40 motion-safe:animate-pulse" /><span className="sr-only">{text}</span></div>
+          : <div className="absolute inset-0 flex items-center justify-center p-3 text-center text-xs text-white/70">{text}</div>
+      })()}
     </div>
   )
 }
