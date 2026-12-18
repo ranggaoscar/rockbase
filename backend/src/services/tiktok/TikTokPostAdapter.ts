@@ -292,6 +292,21 @@ export function optionalSheetClose(nodes: UiNode[]): UiNode | null {
 }
 
 /**
+ * Marketing e-mail opt-in over the For You feed (HP-1, 18 Dec): "Dapatkan info terbaru melalui email Anda?"
+ * [Dapatkan info terbaru]. Its close ✕ carries no label: the one small clickable, text-free control in the
+ * panel's top-right, above the title. Only that ✕ is ever pressed; when it is not found, nothing is.
+ */
+const EMAIL_OPT_IN = /^Dapatkan info terbaru melalui email Anda\?$/;
+export function emailOptInClose(nodes: UiNode[]): UiNode | null {
+  const title = nodes.find((n) => visible(n) && EMAIL_OPT_IN.test(n.text.trim()));
+  if (!title) return null;
+  const closes = nodes.filter((n) => n.clickable && visible(n) && !n.text.trim() && (!n.contentDesc.trim() || isDesc(n, T.close))
+    && n.bounds.x2 - n.bounds.x1 <= 220 && n.bounds.y2 - n.bounds.y1 <= 220
+    && n.bounds.y2 <= title.bounds.y1 && n.bounds.y1 >= title.bounds.y1 - 500 && n.bounds.x1 >= title.center.x);
+  return closes.length === 1 ? closes[0] : null;
+}
+
+/**
  * Prompts TikTok (or MIUI on its behalf) shows after a post or a switch. Each is matched on its exact
  * wording and answered with its refusal / close control only; nothing is ever allowed or filled in.
  * `system` = drawn by MIUI's permission manager, not by TikTok (focus is on that dialog).
@@ -300,6 +315,8 @@ const MIUI_PERMISSION = 'com.lbe.security.miui';
 export function promptDismissal(nodes: UiNode[]): { node: UiNode; what: string; system: boolean } | null {
   const sheet = optionalSheetClose(nodes);
   if (sheet) return { node: sheet, what: 'phone number sheet', system: false };
+  const email = emailOptInClose(nodes);
+  if (email) return { node: email, what: 'e-mail updates prompt', system: false };
   const contacts = nodes.some((n) => visible(n) && /izinkan akses ke kontak Anda|allow access to your contacts/i.test(n.text));
   if (contacts) {
     const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don't allow)$/i.test(n.text.trim()));

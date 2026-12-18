@@ -155,6 +155,18 @@ const publicDialog = [
 assert.strictEqual(publicPostConfirm(publicDialog)!.text, 'Posting Sekarang');
 assert.strictEqual(publicPostConfirm(contactsPrompt), null);
 assert.strictEqual(promptDismissal(publicDialog), null, 'the publish confirmation is never refused or closed as a prompt');
+// E-mail updates opt-in over the For You feed (live dump 18 Dec): only the unlabeled ✕, never the primary.
+const emailOptIn = [
+  n('', '', 'touch_outside', 'View', true, [0, 0, 1080, 2168]),
+  n('', '', 'u0b', 'FrameLayout', true, [44, 1173, 1036, 2168]),
+  n('Dapatkan info terbaru melalui email Anda?', '', 'c5x', 'TextView', false, [161, 1558, 919, 1736]),
+  n('Anda juga akan dikirimi konten yang sedang tren, buletin, promosi, pembaruan akun, dan banyak lagi.', '', 'c5s', 'TextView', false, [124, 1769, 955, 1907]),
+  n('Dapatkan info terbaru', '', '', 'Button', true, [121, 2006, 959, 2149]),
+  n('', '', 'ehu', 'FrameLayout', true, [893, 1173, 1036, 1316]),
+];
+assert.deepStrictEqual([promptDismissal(emailOptIn)!.what, promptDismissal(emailOptIn)!.node.center], ['e-mail updates prompt', { x: 965, y: 1245 }]);
+assert.strictEqual(promptDismissal(emailOptIn.slice(0, 5)), null, 'without its close button nothing is pressed (never the primary)');
+assert.strictEqual(promptDismissal([...emailOptIn, n('', '', 'zz1', 'ImageView', true, [900, 1330, 1030, 1450])]), null, 'two candidates: nothing pressed');
 
 // ── resume card ("Lanjut mengedit postingan ini?"): a wide red pill in the top band ──
 const frame = (pill: { y: number; x1: number; x2: number } | null) => {
@@ -293,6 +305,10 @@ class FakeTransport implements TikTokUiTransport {
   const still = new Frozen(); still.keepFrozen = true;
   await assert.rejects(new TikTokPostAdapter(still, 1).ensureInstagramForeground(), /could not be read/);
   assert.strictEqual(still.stops, 1, 'restarted once only');
+  // Job start on the feed with the e-mail opt-in on top: ✕ once, then the profile.
+  const feedPrompt = new FakeTransport(); feedPrompt.screen = emailOptIn; feedPrompt.next = [profile('alpha.one', emptyGrid)];
+  assert.strictEqual(await new TikTokPostAdapter(feedPrompt, 1).readActiveUsername(), 'alpha.one');
+  assert.deepStrictEqual(feedPrompt.taps, [[965, 1245]], 'e-mail prompt closed with its ✕ only');
   console.log('PASS TikTok video: post screen, direct surface, approved single press, focus gap, discard to the same profile, one cold restart');
   console.log('PASS android-tiktok-post: screens, album, Story guard, switcher point, grid, optional sheet, resume card, prompts, public confirm, single Posting');
 })().catch((error) => { console.error(error); process.exit(1); });
