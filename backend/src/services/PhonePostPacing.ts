@@ -60,6 +60,38 @@ export function paceProfile(value: unknown): PaceProfile | null {
 export const randomIn = (range: Range, random: () => number = Math.random) =>
   Math.round(range[0] + (range[1] - range[0]) * random());
 
+/**
+ * Queue order for one phone. 'random' shuffles everything; 'slot' groups accounts by app slot
+ * (platform + Instagram slot: main app, Dual app, other slots) so the phone changes app as rarely
+ * as possible, and shuffles only inside each group. The app order is fixed: Instagram (slot 0, 999,
+ * …), then TikTok.
+ */
+export type BatchOrder = 'random' | 'slot';
+export function parseBatchOrder(value: unknown): BatchOrder | null {
+  return value === 'random' || value === 'slot' ? value : null;
+}
+const slotRank = (item: { platform: string; androidUserId: number | null }) =>
+  (item.platform === 'Instagram' ? 0 : item.platform === 'TikTok' ? 10_000 : 20_000) + (item.androidUserId ?? 0);
+export function orderPhoneQueue<T extends { platform: string; androidUserId: number | null }>(
+  items: T[], order: BatchOrder, random: () => number = Math.random,
+): T[] {
+  const list = items.slice();
+  const shuffle = (group: T[]) => {
+    for (let i = group.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [group[i], group[j]] = [group[j], group[i]];
+    }
+  };
+  if (order === 'random') { shuffle(list); return list; }
+  const groups = new Map<number, T[]>();
+  for (const item of list) {
+    const key = slotRank(item);
+    const group = groups.get(key) ?? [];
+    group.push(item); groups.set(key, group);
+  }
+  return [...groups.keys()].sort((a, b) => a - b).flatMap((key) => { const group = groups.get(key)!; shuffle(group); return group; });
+}
+
 /** Stable per-job pause: re-evaluating a waiting job never re-rolls (or shortens) its gap. */
 export function gapForJob(jobId: string, pace: PaceProfile): number {
   let hash = 2166136261;

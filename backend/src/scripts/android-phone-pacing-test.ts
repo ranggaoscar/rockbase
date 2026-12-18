@@ -17,7 +17,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { PrismaClient } from '@prisma/client';
 import { accountScanDecision, AndroidScheduler } from '../services/AndroidScheduler';
-import { decidePacing, gapForJob, MIN_POST_SPACING_MS, PHONE_PACES, planPhoneQueue, wibDayStart } from '../services/PhonePostPacing';
+import { decidePacing, gapForJob, MIN_POST_SPACING_MS, orderPhoneQueue, parseBatchOrder, PHONE_PACES, planPhoneQueue, wibDayStart } from '../services/PhonePostPacing';
 import { InstagramAndroidWorker } from '../services/instagram/InstagramAndroidWorker';
 import { InstagramPublishExpectation, InstagramSecurityState, InstagramUiAdapter } from '../services/instagram/InstagramUiAdapter';
 
@@ -48,6 +48,22 @@ function pureTests() {
   }
   assert.ok(late[late.length - 1] >= wib(8, 0, 16), 'the rest of a late batch moves to tomorrow morning');
   console.log('PASS plan: cepat ≈ 4.5–5 min per account, 10 accounts ≈ 45 min, active hours respected, evening spill to next morning');
+
+  // Queue order per phone: 'slot' groups accounts by app slot (IG main → IG Dual → TikTok), random inside.
+  assert.equal(parseBatchOrder('slot'), 'slot'); assert.equal(parseBatchOrder('random'), 'random'); assert.equal(parseBatchOrder('anything'), null);
+  const mixed = [
+    { id: 'tt1', platform: 'TikTok', androidUserId: 0 }, { id: 'ig1', platform: 'Instagram', androidUserId: 0 },
+    { id: 'dual1', platform: 'Instagram', androidUserId: 999 }, { id: 'ig2', platform: 'Instagram', androidUserId: 0 },
+    { id: 'tt2', platform: 'TikTok', androidUserId: 0 }, { id: 'dual2', platform: 'Instagram', androidUserId: 999 },
+  ];
+  const before = mixed.map(x => x.id).join(',');
+  const grouped = orderPhoneQueue(mixed, 'slot', seq([0.1, 0.9, 0.3])).map(x => x.id);
+  assert.equal(mixed.map(x => x.id).join(','), before, 'the input list is not mutated');
+  assert.deepEqual([...grouped.slice(0, 2)].sort(), ['ig1', 'ig2'], 'Instagram main app first');
+  assert.deepEqual([...grouped.slice(2, 4)].sort(), ['dual1', 'dual2'], 'then the Instagram Dual app');
+  assert.deepEqual([...grouped.slice(4)].sort(), ['tt1', 'tt2'], 'then TikTok');
+  assert.deepEqual([...orderPhoneQueue(mixed, 'random', seq([0.5, 0.25])).map(x => x.id)].sort(), ['dual1', 'dual2', 'ig1', 'ig2', 'tt1', 'tt2'], 'random keeps every account');
+  console.log('PASS slot order: grouped IG main → IG Dual → TikTok, shuffled only inside each group');
 
   const pace = PHONE_PACES.cepat;
   const base = { jobId: 'job-a', pace, notBefore: null, lastSessionEndAt: null, lastPublishAt: null, accountPostsToday: 0 };

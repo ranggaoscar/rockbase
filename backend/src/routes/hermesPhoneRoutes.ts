@@ -34,7 +34,7 @@ import { getRockBaseMode } from '../middleware/runtimeMode';
 import { AccountScanService, slotLabel } from '../services/AccountScanService';
 import { AccountMappingService } from '../services/AccountMappingService';
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
-import { defaultPace, parsePace, planPhoneQueue, PhonePace } from '../services/PhonePostPacing';
+import { defaultPace, orderPhoneQueue, parseBatchOrder, parsePace, planPhoneQueue, PhonePace } from '../services/PhonePostPacing';
 import { textInputProblem } from '../services/instagram/AdbInstagramUiAdapter';
 
 const router = Router();
@@ -266,6 +266,8 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
     if (typeof batchKey !== 'string' || !/^[a-zA-Z0-9_:-]{8,100}$/.test(batchKey)) { res.status(400).json({ error: 'batchKey (8-100 safe chars) required' }); return; }
     const pace = body.pace === undefined ? defaultPace() : parsePace(body.pace);
     if (!pace) { res.status(400).json({ error: 'pace must be cepat, normal or santai' }); return; }
+    const order = body.order === undefined ? 'random' : parseBatchOrder(body.order);
+    if (!order) { res.status(400).json({ error: 'order must be random or slot' }); return; }
     const posts = Array.isArray(body.posts) ? body.posts : [];
     if (!posts.length || posts.length > 50) { res.status(400).json({ error: 'posts must hold 1-50 items: { accountId, caption, media }' }); return; }
     const startAt = body.startAt ? new Date(body.startAt) : new Date();
@@ -327,9 +329,10 @@ router.post('/phone-posts/batch', async (req: Request, res: Response) => {
     const now = new Date();
     const start = startAt > now ? startAt : now;
     for (const [deviceId, list] of byPhone) {
-      if (body.shuffle !== false) list.sort(() => Math.random() - 0.5);
-      const times = planPhoneQueue(list.length, { pace, start });
-      list.forEach((item, i) => rows.push({ accountId: item.account.id, deviceId, type: 'ANDROID_IMAGE_POST', status: 'QUEUED', approvedAt: now,
+      // shuffle:false keeps the caller's order; otherwise random across the phone, or grouped by app slot.
+      const queue = body.shuffle === false ? list : orderPhoneQueue(list.map(item => ({ item, platform: item.account.platform, androidUserId: item.account.androidUserId ?? null })), order).map(entry => entry.item);
+      const times = planPhoneQueue(queue.length, { pace, start });
+      queue.forEach((item, i) => rows.push({ accountId: item.account.id, deviceId, type: 'ANDROID_IMAGE_POST', status: 'QUEUED', approvedAt: now,
         ...decisionData(item), caption: item.caption, mediaPath: item.file, mediaSha256: item.sha256, idempotencyKey: `android-image:${batchId}:${item.account.id}`,
         notBefore: times[i], pace, batchId }));
     }
