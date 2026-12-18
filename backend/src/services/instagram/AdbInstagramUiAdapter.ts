@@ -276,7 +276,13 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
       const id = field('_id');
       if (!id || !/^\d+$/.test(id) || field('_data') !== `/storage/emulated/0/Pictures/RockBase/${filename}`)
         throw new InstagramScreenExpectationError('MediaStore Reel path mismatch');
-      const taken = Number(field('datetaken'));
+      // Android 11+ leaves datetaken NULL for a video without a creation time (RockBase strips all metadata,
+      // GPS included). MediaStore then dates it by the file (HP-7D73, Android 15, 18 Dec); Android 10 filled
+      // datetaken from the file itself. Same clock either way, so fall back to date_modified / date_added.
+      const takenField = field('datetaken');
+      const fileSeconds = Number(field('date_modified') ?? field('date_added'));
+      const taken = takenField && /^\d+$/.test(takenField) && Number(takenField) > 0 ? Number(takenField)
+        : Number.isSafeInteger(fileSeconds) && fileSeconds > 1e9 ? fileSeconds * 1000 : NaN;
       if (field('_size') !== size || !Number.isSafeInteger(taken) || taken < 1e12) continue;
       const start = Math.floor(taken / 60000) * 60;
       const local = await this.run(['shell', `date -d @${start} "+%F %R"`]);
@@ -424,6 +430,28 @@ function darkestSum(screen: RawScreen, box: { x1: number; x2: number; y1: number
     }
   }
   return min;
+}
+
+/**
+ * Instagram's dark theme (HP-7D73, 18 Dec): near-black background, light-grey placeholder, white typed text.
+ * True when the whole first row of the box is near-black.
+ */
+export function darkBackground(screen: RawScreen, box: { x1: number; x2: number; y1: number }): boolean {
+  const y = Math.max(0, Math.min(screen.height - 1, box.y1));
+  for (let x = Math.max(0, box.x1); x < Math.min(screen.width, box.x2); x += 2) {
+    const i = (y * screen.width + x) * 4;
+    if (screen.rgba[i] + screen.rgba[i + 1] + screen.rgba[i + 2] > 120) return false;
+  }
+  return true;
+}
+
+/** Colour-inverted copy: lets the light-theme ink rules read a dark-theme screen unchanged. */
+export function invertScreen(screen: RawScreen): RawScreen {
+  const rgba = Buffer.alloc(screen.rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 255 - screen.rgba[i]; rgba[i + 1] = 255 - screen.rgba[i + 1]; rgba[i + 2] = 255 - screen.rgba[i + 2]; rgba[i + 3] = 255;
+  }
+  return { ...screen, rgba };
 }
 
 /**
@@ -1072,8 +1100,19 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     const bottom = below.length ? Math.min(...below) : 0;
     if (!bottom || bottom - top < Math.round(h * 0.05)) return;
     window.y2 = Math.min(window.y2, bottom - 4);
+    // Some IG 458 builds (HP-7D73, 18 Dec) expose the field: one EditText caption_input_text_view whose text is
+    // still its placeholder. Use it only when it is the single such field, below the media and above the rows.
+    const fields = nodes.filter(n => shown(n) && n.resourceId.endsWith('/caption_input_text_view'));
+    if (fields.length) {
+      const f = fields[0];
+      return fields.length === 1 && f.clickable && f.enabled && f.bounds.y1 > top && f.bounds.y2 <= bottom
+        && /^(Tulis keterangan|Tambahkan keterangan)[^\n]*(\.\.\.|\u2026)$/.test(f.text.trim())
+        ? { x: Math.round(w * 0.3), y: f.center.y } : undefined;
+    }
     if (nodes.some(n => shown(n) && (n.text || n.contentDesc) && n.bounds.y1 < window.y2 && n.bounds.y2 > window.y1)) return;
     const strip = { x1: Math.round(w * 0.04), x2: Math.round(w * 0.2) };
+    // Dark theme: invert, so grey placeholder stays "grey" and white typed text becomes "black" (refused).
+    if (darkBackground(screen, { x1: strip.x1, x2: Math.round(w * 0.7), y1: window.y1 })) screen = invertScreen(screen);
     const band = findFirstTextBand(screen, { ...strip, ...window });
     if (!band) return;
     const ink = darkestSum(screen, { x1: strip.x1, x2: Math.round(w * 0.7), y1: band.y - Math.ceil(band.height / 2), y2: band.y + Math.ceil(band.height / 2) });

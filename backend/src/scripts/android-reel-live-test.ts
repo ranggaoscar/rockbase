@@ -79,7 +79,19 @@ async function main() {
   assert.equal(target([...cover, intruder], coverPixels), undefined, 'an accessible node inside the field area');
   const cover2 = cover.find(n => n.text === 'Edit sampul')!;
   assert.equal(target([...cover, { ...cover2, bounds: { ...cover2.bounds, x1: 0, x2: 200 } }], coverPixels), undefined, 'two media blocks');
-  console.log('PASS caption field: recorded cover layout and Compose layout found; blank, filled, intruding or ambiguous layouts refused');
+  // Accessible field (HP-7D73 IG 458, dark theme, 18 Dec): one caption_input_text_view still holding its placeholder.
+  const field = (text: string, extra: Partial<UiNode> = {}) => ({ ...intruder, resourceId: 'com.instagram.android:id/caption_input_text_view',
+    className: 'android.widget.AutoCompleteTextView', text, contentDesc: 'Tulis keterangan', clickable: true, enabled: true,
+    bounds: { x1: 44, y1: 1112, x2: 1036, y2: 1244 }, center: { x: 540, y: 1178 }, ...extra }) as UiNode;
+  const dark = Buffer.alloc(W * H * 4, 0);
+  assert.deepEqual(target([...cover, field('Tulis keterangan dan tambahkan tagar...')], dark), { x: 324, y: 1178 }, 'accessible placeholder field');
+  assert.equal(target([...cover, field('Black Coin.')], dark), undefined, 'accessible field already holds text');
+  assert.equal(target([...cover, field('Tulis keterangan dan tambahkan tagar...'), field('Tulis keterangan dan tambahkan tagar...', { center: { x: 540, y: 1200 } })], dark), undefined, 'two caption fields');
+  // Dark theme (Compose layout): the inverted frame keeps the placeholder rule; white typed text stays refused.
+  const invert = (b: Buffer) => { const o = Buffer.from(b); for (let i = 0; i < o.length; i += 4) { o[i] = 255 - o[i]; o[i + 1] = 255 - o[i + 1]; o[i + 2] = 255 - o[i + 2]; } return o; };
+  assert.deepEqual(target(compose, invert(composePixels)), { x: 324, y: 1135 }, 'dark-theme placeholder found');
+  assert.equal(target(cover, invert(paint(coverPixels, 1100, 1160, 20))), undefined, 'dark theme: white typed text refused');
+  console.log('PASS caption field: recorded cover layout and Compose layout found; blank, filled, intruding or ambiguous layouts refused; accessible field and dark theme handled');
 
   // ── 2. Typing only after the input method serves Instagram's caption view ──
   for (const ime of ['caption', 'other', 'hidden'] as const) {

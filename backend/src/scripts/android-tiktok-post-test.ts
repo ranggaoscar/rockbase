@@ -185,6 +185,15 @@ const contactsEn = [
   n('OK', '', '', 'Button', true, [540, 1370, 925, 1500]),
 ];
 assert.deepStrictEqual([promptDismissal(contactsEn)!.node.text, promptDismissal(contactsEn)!.what], ['Don\u2019t allow', 'contacts prompt']);
+// "Link email" prompt (frames HP-7D73 48.2.3, 18 Dec): Not now only, never OK.
+const linkEmail = [
+  n('Link email', '', '', 'TextView', false, [260, 560, 820, 620]),
+  n('Get discovered by people you may know and help make ads more relevant by linking your Android email addresses. Learn more', '', '', 'TextView', false, [220, 640, 860, 820]),
+  n('Not now', '', '', 'Button', true, [220, 880, 540, 960]),
+  n('OK', '', '', 'Button', true, [540, 880, 860, 960]),
+];
+assert.deepStrictEqual([promptDismissal(linkEmail)!.node.text, promptDismissal(linkEmail)!.what], ['Not now', 'link e-mail prompt']);
+assert.strictEqual(promptDismissal([linkEmail[0], linkEmail[2], linkEmail[3]]), null, 'title without the e-mail text: nothing pressed');
 // Empty description placeholders (48.0.4 Indonesian, 48.2.3 English live 18 Dec) vs typed text.
 assert.ok(isDescriptionHint('Writing a long description can help get 3x more views on average.'));
 assert.ok(isDescriptionHint('Tambahkan deskripsi...'));
@@ -289,6 +298,23 @@ class FakeTransport implements TikTokUiTransport {
   process.env.ANDROID_PUBLISH_APPROVED = 'true';
   await adapter.pressShare();
   assert.deepStrictEqual(fake.taps, [[799, 2137]], 'exactly one tap, on the bottom Posting button');
+  // Song still loading ("Loading..." pill without an X, live 18 Dec): wait, then remove it once it shows.
+  class LoadingSong extends FakeTransport {
+    dumps = 0;
+    async dump() {
+      this.dumps++;
+      if (this.screen === loading && this.dumps >= 3) this.screen = editor('Negoro Angin');
+      return super.dump();
+    }
+  }
+  const loading = editor('Loading...').filter((x) => !/(e99|e9_)$/.test(x.resourceId));
+  const song = new LoadingSong(); song.screen = loading; song.next = [editor('Tambah suara'), postScreen('')];
+  // Gets past the song (and Next) to the description; this fake has no keyboard, so typing stops there.
+  await assert.rejects(new TikTokPostAdapter(song, 1).enterCaption('Armany Grey'), /Keyboard did not open/);
+  assert.deepStrictEqual(song.taps[0], [709, 257], 'the X is pressed only after the song finished loading');
+  const stuck = new FakeTransport(); stuck.screen = loading;
+  await assert.rejects(new TikTokPostAdapter(stuck, 1).enterCaption('Armany Grey'), /remove-song button/);
+  assert.strictEqual(stuck.taps.length, 0, 'never loads: nothing tapped');
   fake.screen = editor('Tambah suara');
   await assert.rejects(adapter.pressShare(), /Posting was not pressed/);
   assert.strictEqual(fake.taps.length, 1);

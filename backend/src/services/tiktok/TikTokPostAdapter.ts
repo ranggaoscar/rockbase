@@ -366,6 +366,13 @@ export function promptDismissal(nodes: UiNode[]): { node: UiNode; what: string; 
     const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don['\u2019]t allow)$/i.test(plain(n.text)));
     if (deny.length === 1) return { node: deny[0], what: 'contacts prompt', system: false };
   }
+  // 48.2.3 English (HP-7D73, 18 Dec, over the feed after a switch): "Link email" / "Get discovered by people you
+  // may know ... by linking your Android email addresses." [Not now][OK]. Only "Not now"; OK is never pressed.
+  if (nodes.some((n) => visible(n) && /^(Link email|Tautkan email)$/i.test(plain(n.text)))
+    && nodes.some((n) => visible(n) && /linking your Android email|menautkan alamat email Android/i.test(plain(n.text)))) {
+    const later = nodes.filter((n) => n.clickable && visible(n) && /^(Not now|Lain kali|Jangan sekarang)$/i.test(plain(n.text)));
+    if (later.length === 1) return { node: later[0], what: 'link e-mail prompt', system: false };
+  }
   const shortcut = nodes.some((n) => n.resourceId === `${MIUI_PERMISSION}:id/permission_group_title` && /pintasan ke Layar utama|home screen shortcut/i.test(n.text));
   if (shortcut) {
     const deny = nodes.filter((n) => n.clickable && visible(n) && n.resourceId === `${MIUI_PERMISSION}:id/button2` && /^(Tolak|Deny|Reject)\b/i.test(n.text.trim()));
@@ -818,12 +825,24 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     if (classifyTikTokPostScreen(nodes) === 'EDITOR') {
       // TikTok adds a suggested song. Remove it: the post keeps its own (silent) audio.
       for (let i = 0; i < 2; i++) {
+        const removeButton = (list: UiNode[]) => {
+          const p = list.find((n) => ID('tv_top_text').test(n.resourceId));
+          return p && list.find((n) => n.clickable && visible(n) && n.bounds.x1 >= p.bounds.x2 - 12 && n.bounds.x1 <= p.bounds.x2 + 60
+            && n.bounds.y1 < p.bounds.y2 && n.bounds.y2 > p.bounds.y1
+            && list.some((c) => isDesc(c, T.close) && inside(n, c.center.x, c.center.y)));
+        };
+        // The suggested song is still loading right after the editor opens ("Loading..." pill without an X,
+        // HP-7D73 48.2.3, 18 Dec): wait for it, bounded, instead of giving up.
+        for (let wait = 0; wait < 5; wait++) {
+          const p = nodes.find((n) => ID('tv_top_text').test(n.resourceId));
+          if (p && (T.noSound.test(p.text.trim()) || removeButton(nodes))) break;
+          await delay(this.pauseMs * 2);
+          nodes = await this.waitFor(['EDITOR'], 'TikTok editor closed while the song loaded');
+        }
         const pill = nodes.find((n) => ID('tv_top_text').test(n.resourceId));
         if (!pill) throw new InstagramScreenExpectationError('TikTok sound control not found');
         if (T.noSound.test(pill.text.trim())) break;
-        const x = nodes.find((n) => n.clickable && visible(n) && n.bounds.x1 >= pill.bounds.x2 - 12 && n.bounds.x1 <= pill.bounds.x2 + 60
-          && n.bounds.y1 < pill.bounds.y2 && n.bounds.y2 > pill.bounds.y1
-          && nodes.some((c) => isDesc(c, T.close) && inside(n, c.center.x, c.center.y)));
+        const x = removeButton(nodes);
         if (!x) throw new InstagramScreenExpectationError('Could not find the remove-song button');
         await this.tapPoint(nodes, x.center.x, x.center.y);
         await delay(this.pauseMs);
