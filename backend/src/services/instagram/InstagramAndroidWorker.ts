@@ -396,12 +396,21 @@ export class InstagramAndroidWorker {
         return { status: 'SKIPPED', reason: outcome.reason };
       }
       if (error instanceof InstagramSecurityError) {
-        await this.prisma.socialAccount.update({ where: { id: account.id },
-          data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: clamp(error.message) } });
+        // A human-verification wall names its account. When it names another account on this slot it is not
+        // evidence against this one, but it blocks the whole app slot: hold the phone instead of letting every
+        // following job hit the same wall (18 Dec, HP-7D73: four jobs in a row).
+        const subject = error.securityState === 'CHECKPOINT' ? (this.adapter as { checkpointSubject?: string | null }).checkpointSubject ?? null : null;
+        const own = !subject || normalized(subject) === normalized(account.username);
+        const slot = account.androidUserId ?? 0;
+        const slotName = slot === 0 ? 'Utama' : slot === 999 ? 'Dual app' : `User ${slot}`;
+        const reason = subject ? `Instagram (${slotName}) meminta verifikasi manusia untuk @${subject}. Selesaikan manual di HP; RockBase tidak melewati verifikasi.` : error.message;
+        if (own) await this.prisma.socialAccount.update({ where: { id: account.id },
+          data: { androidHealth: 'NEEDS_ATTENTION', androidHealthReason: clamp(reason) } });
         const evidence = await this.evidence(job, `security-${error.securityState.toLowerCase()}`);
-        await this.finish(jobId, 'NEEDS_ATTENTION', `SECURITY_${error.securityState}`, error.message, null, evidence);
-        this.activity(account.workspaceId, account.id, jobId, 'security', error.securityState.toLowerCase(), {});
-        return { status: 'NEEDS_ATTENTION', reason: error.message };
+        await this.finish(jobId, 'NEEDS_ATTENTION', own ? `SECURITY_${error.securityState}` : 'SLOT_CHECKPOINT', reason, null, evidence);
+        this.activity(account.workspaceId, account.id, jobId, 'security', error.securityState.toLowerCase(), { subject });
+        return { status: 'NEEDS_ATTENTION', reason,
+          deviceAttention: subject ? `[IG_CHECKPOINT:${slot}] Instagram (${slotName}): selesaikan verifikasi @${subject} di HP, lalu buka profil aktif.` : undefined };
       }
       if (error instanceof InstagramUiNotInspectedError) {
         // A RockBase gap, not an account problem: leave account health alone, fail closed.

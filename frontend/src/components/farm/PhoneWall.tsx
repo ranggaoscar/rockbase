@@ -171,7 +171,7 @@ function activity(device: PhoneDevice, inv?: Inventory | null): { label: string;
   if (owner.startsWith('operator:')) return { label: 'Dipegang operator', tone: 'warn' }
   if (device.status === 'BUSY' || (owner && !owner.startsWith('idle:'))) return { label: 'Agent bekerja', tone: 'agent' }
   if (device.status === 'OFFLINE') return { label: 'Tidak tersambung', tone: 'off', detail: 'Colok kabel USB dan buka kunci HP' }
-  if (device.status === 'ATTENTION' || device.status === 'ERROR') return { label: 'Perlu dicek', tone: 'warn', detail: device.lastError?.replace(/^\[IG_(?:LOGOUT|REEL):\d+\] /, '') }
+  if (device.status === 'ATTENTION' || device.status === 'ERROR') return { label: 'Perlu dicek', tone: 'warn', detail: device.lastError?.replace(/^\[IG_(?:LOGOUT|REEL|CHECKPOINT):\d+\] /, '') }
   return { label: device.queueCount ? `Siap · ${device.queueCount} menunggu` : 'Siap', tone: 'ok' }
 }
 const ACT_TEXT = { agent: 'text-signal', ok: 'text-patina', warn: 'text-ochre', off: 'text-muted-foreground' }
@@ -327,7 +327,7 @@ function PhonePanel({ device, info, inv, rows, onChanged, onReload, onFocus, onC
   const offline = device.status === 'OFFLINE'
   const running = inv?.scan?.state === 'running'
   const identityProblem = (device.status === 'ATTENTION' || device.status === 'ERROR') && /identity|marker/i.test(device.lastError || '')
-  const logoutHold = device.status === 'ATTENTION' && /^\[IG_(?:LOGOUT|REEL):\d+\] /.test(device.lastError || '')
+  const logoutHold = device.status === 'ATTENTION' && /^\[IG_(?:LOGOUT|REEL|CHECKPOINT):\d+\] /.test(device.lastError || '')
   const unmapped = rows.filter((r) => r.group === 'setup' && !r.elsewhere).length
   async function run(kind: string, fn: () => Promise<string | void>) {
     setWorking(kind); setErr(''); setMsg('')
@@ -344,7 +344,7 @@ function PhonePanel({ device, info, inv, rows, onChanged, onReload, onFocus, onC
   const checkPhone = () => run('check', async () => {
     const { data } = await api.post<{ device: PhoneDevice }>(`/android/devices/${device.id}/health`, { logoutHold: device.lastError })
     if (data.device.status !== 'READY') throw new Error('HP belum siap. Tutup popup dan buka profil Instagram yang aktif, lalu cek lagi.')
-    return device.lastError?.startsWith('[IG_REEL:') ? 'HP siap. Reel tetap perlu ditinjau.' : 'HP siap. Akun yang keluar tetap perlu login ulang dan verifikasi.'
+    return device.lastError?.startsWith('[IG_REEL:') ? 'HP siap. Reel tetap perlu ditinjau.' : device.lastError?.startsWith('[IG_CHECKPOINT:') ? 'HP siap. Posting Instagram lanjut setelah verifikasi selesai.' : 'HP siap. Akun yang keluar tetap perlu login ulang dan verifikasi.'
   })
   const reconnect = () => run('identity', async () => { await api.post(`/android/devices/${device.id}/reconnect-identity`); return `${device.name} tersambung lagi.` })
   const facts = [device.model || info?.model, info?.androidVersion && `Android ${info.androidVersion}`, info?.batteryLevel != null && `Baterai ${info.batteryLevel}%`].filter(Boolean)

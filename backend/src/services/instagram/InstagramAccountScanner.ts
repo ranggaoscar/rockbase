@@ -4,7 +4,7 @@ import { androidAdbPath } from '../AndroidIdentityService';
 import { androidRuntime } from '../AndroidRuntimeService';
 import { isAdbSerial } from '../androidSerial';
 import { swipeArgs, tapArgs } from '../androidTouch';
-import { AdbInstagramUiAdapter, setupDecline, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
+import { AdbInstagramUiAdapter, profileIdentity, setupDecline, UiNode, INSTAGRAM_PACKAGE } from './AdbInstagramUiAdapter';
 
 /**
  * Read-only inventory of the Instagram accounts logged in on one Android user (app slot).
@@ -34,7 +34,8 @@ export function classifyScreen(nodes: UiNode[]): ScanScreen {
   // Full-screen "Akun Meta Anda sudah siap" notice (IG 458, live on a Dual app slot). Its only button is
   // "Tinjau akun" (opens Accounts Center); Back dismisses it and leaves the account untouched.
   if (nodes.some((n) => META_READY.test(label(n))) && nodes.some((n) => /^Tinjau akun$/i.test(label(n)))) return 'META_READY';
-  if (has('action_bar_title') && (has('profile_action_bar') || nodes.some((n) => /^(Edit profil|Edit profile)$/i.test(label(n))))) return 'OWN_PROFILE';
+  // Classic title or the prominent-name header (see profileIdentity).
+  if (profileIdentity(nodes) && (has('profile_action_bar') || nodes.some((n) => /^(Edit profil|Edit profile)$/i.test(label(n))))) return 'OWN_PROFILE';
   if (has('profile_tab')) return 'MAIN';
   if (has('action_bar_button_back')) return 'DETAIL';
   if (nodes.some((n) => /^(Masuk|Log in|Log In)$/i.test(label(n))) && nodes.some((n) => /(Kata sandi|Password)/i.test(label(n)))) return 'LOGIN';
@@ -155,8 +156,9 @@ export class InstagramAccountScanner {
     }
     if (screen !== 'OWN_PROFILE') return fail('Could not reach the own profile within 11 steps');
 
-    const title = nodes.find((n) => n.resourceId === ID('action_bar_title'));
-    const active = title && USERNAME_RE.test(title.text.trim()) ? title.text.trim() : null;
+    const identity = profileIdentity(nodes);
+    const title = identity?.opener;
+    const active = identity && USERNAME_RE.test(identity.username) ? identity.username : null;
     if (!title || !active) return fail('Profile username title not readable');
     step(`Akun aktif: @${active}`);
 

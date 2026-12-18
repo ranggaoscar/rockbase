@@ -6,7 +6,7 @@
 import assert from 'assert';
 import { readFileSync } from 'fs';
 import * as path from 'path';
-import { parseUiXml, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
+import { humanCheckSubject, metaReadySheet, parseUiXml, profileIdentity, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { classifyScreen, parseSwitcher, InstagramAccountScanner, ScanTransport } from '../services/instagram/InstagramAccountScanner';
 import { instagramSystemAccounts, slotIssue } from '../services/AccountScanService';
 import { swipeArgs, tapArgs } from '../services/androidTouch';
@@ -22,6 +22,25 @@ assert.strictEqual(classifyScreen(fx('promo-u999')), 'PROMO');
 assert.strictEqual(classifyScreen(fx('main-u999')), 'MAIN');
 for (const s of ['switcher-top-u0', 'switcher-end-u0', 'switcher-top-u999', 'switcher-end-u999']) assert.strictEqual(classifyScreen(fx(s)), 'SWITCHER', s);
 assert.strictEqual(classifyScreen(fx('meta-account-ready')), 'META_READY', 'live "Akun Meta Anda sudah siap" notice');
+assert.ok(metaReadySheet(fx('meta-account-ready')) && !metaReadySheet(fx('own-profile-u0')), 'Meta sheet: one Back closes it');
+
+// Profile identity: classic title and the prominent-name header (live 18 Dec, Dual app, sanitized).
+const classic = profileIdentity(fx('own-profile-u0'))!;
+assert.strictEqual(classic.layout, 'classic');
+assert.ok(/action_bar_title$/.test(classic.opener.resourceId));
+const prominent = fx('own-profile-prominent-u999');
+assert.strictEqual(classifyScreen(prominent), 'OWN_PROFILE', 'prominent-name header is the own profile');
+assert.deepStrictEqual((({ username, displayName, layout }) => ({ username, displayName, layout }))(profileIdentity(prominent)!),
+  { username: 'studio.fixture', displayName: 'Studio Fixture', layout: 'prominent' });
+assert.ok(/profile_header_prominent_name$/.test(profileIdentity(prominent)!.opener.resourceId), 'the name button opens the switcher');
+assert.strictEqual(profileIdentity(prominent.filter((n) => !/prominent_name_chevron$/.test(n.resourceId))), null, 'no chevron: not trusted');
+assert.strictEqual(profileIdentity(prominent.map((n) => /full_name_above_vanity$/.test(n.resourceId) ? { ...n, text: 'Studio Fixture Two' } : n)), null, 'line below is not a username');
+assert.strictEqual(profileIdentity(prominent.map((n) => /full_name_above_vanity$/.test(n.resourceId) ? { ...n, bounds: { ...n.bounds, y1: 900, y2: 940 } } : n)), null, 'line not directly below the name');
+
+// Human verification wall: names its account, never tapped.
+assert.strictEqual(humanCheckSubject(fx('human-check')), 'other.fixture');
+assert.strictEqual(classifyScreen(fx('human-check')), 'UNKNOWN', 'the scanner never treats it as a profile');
+assert.strictEqual(humanCheckSubject(fx('own-profile-u0')), null);
 
 // Touch: every gesture first pokes user activity (a dimmed phone drops the first touch), taps are a short press.
 assert.deepStrictEqual(tapArgs(100.4, 2264.6, () => 0.5), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';', 'input', 'swipe', '100', '2265', '100', '2265', '95']);

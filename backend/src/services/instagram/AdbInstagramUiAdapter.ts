@@ -302,6 +302,57 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
 
 export interface RawScreen { width: number; height: number; rgba: Buffer }
 
+/**
+ * Own-profile username and the control that opens the account switcher. Two Instagram 458 layouts:
+ *  - classic: action_bar_title holds the username and opens the switcher;
+ *  - prominent name (rolling out per account; live 18 Dec on HP-1 Dual app): no action_bar_title, the display
+ *    name is a large button with a chevron (opens the switcher) and the line right below it
+ *    (profile_header_full_name_above_vanity) holds the username.
+ * Anything else (both, neither, duplicates, misplaced line, not a username) is null: never guessed.
+ */
+export function profileIdentity(nodes: UiNode[]): { username: string; opener: UiNode; displayName: string | null; layout: 'classic' | 'prominent' } | null {
+  const shown = (n: UiNode) => n.bounds.x2 > n.bounds.x1 && n.bounds.y2 > n.bounds.y1;
+  const pick = (id: string) => nodes.filter(n => n.resourceId === `com.instagram.android:id/${id}` && shown(n));
+  const titles = pick('action_bar_title');
+  const names = pick('profile_header_prominent_name');
+  const valid = (v: string) => /^[A-Za-z0-9._]{1,30}$/.test(v) ? v : null;
+  if (titles.length === 1 && !names.length) {
+    const username = valid((titles[0].text || titles[0].contentDesc).replace(/^@/, '').trim());
+    if (!username) return null;
+    const full = pick('profile_header_full_name_above_vanity');
+    return { username, opener: titles[0], displayName: full.length === 1 ? full[0].text.trim() || null : null, layout: 'classic' };
+  }
+  if (titles.length || names.length !== 1 || pick('profile_header_prominent_name_chevron').length !== 1) return null;
+  const lines = pick('profile_header_full_name_above_vanity');
+  const name = names[0];
+  if (lines.length !== 1 || !name.clickable) return null;
+  const line = lines[0];
+  if (line.bounds.y1 < name.bounds.y2 || line.bounds.y1 - name.bounds.y2 > 120 || Math.abs(line.bounds.x1 - name.bounds.x1) > 12) return null;
+  const username = valid(line.text.replace(/^@/, '').trim());
+  return username ? { username, opener: name, displayName: name.text.trim() || null, layout: 'prominent' } : null;
+}
+
+/**
+ * Instagram's human-verification wall ("Konfirmasikan bahwa Anda adalah manusia untuk menggunakan akun Anda,
+ * <username>", ChallengeActivity, live 18 Dec on HP-7D73). Returns the username it names, or null.
+ * RockBase never taps through it: a person must finish it on the phone.
+ */
+export function humanCheckSubject(nodes: UiNode[]): string | null {
+  for (const n of nodes) {
+    const m = /^(?:Konfirmasikan bahwa Anda adalah manusia untuk menggunakan akun Anda|Confirm (?:that )?you(?:'|\u2019)?re (?:a )?human to use your account),\s*@?([A-Za-z0-9._]{1,30})\.?$/i
+      .exec((n.text || n.contentDesc).replace(/\s+/g, ' ').trim());
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/** "Akun Meta Anda sudah siap" sheet over the feed (only button: Tinjau akun). One Back closes it (live 18 Dec, HP-1). */
+export function metaReadySheet(nodes: UiNode[]): boolean {
+  const label = (n: UiNode) => (n.text || n.contentDesc).trim();
+  return nodes.some(n => /^(Akun Meta Anda sudah siap|Your Meta account is ready)$/i.test(label(n)))
+    && nodes.some(n => n.clickable && /^(Tinjau akun|Review account)$/i.test(label(n)));
+}
+
 /** Only the exact secondary action on the observed optional setup dialog. */
 export function setupDecline(nodes: UiNode[]): UiNode | null {
   const one = (id: string) => {
@@ -504,6 +555,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private aboutPending = false;
   /** Set before the approved Reel Share tap: from then on the composer is never discarded. */
   private reelShareTapped = false;
+  /** Username named by the last human-verification wall seen by detectSecurityState. */
+  checkpointSubject: string | null = null;
 
   constructor(private readonly serial: string, transport?: InstagramUiTransport, userId = 0, clock: AdapterClock = realClock) {
     if (!isAdbSerial(serial)) throw new Error('Invalid ADB device serial');
@@ -526,12 +579,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.openProfileTab(nodes);
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
     }
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    if (!title) throw new InstagramScreenExpectationError('Profile username title not found');
-    if ((title.text || '').trim().toLowerCase() === target) return true;
+    const identity = profileIdentity(nodes);
+    if (!identity) throw new InstagramScreenExpectationError('Profile username title not found');
+    if (identity.username.toLowerCase() === target) return true;
     await this.requireSlotFocus();
     const { classifyScreen, parseSwitcher } = await import('./InstagramAccountScanner');
-    await this.tapAndArrive(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }, 'open account switcher', (n) => classifyScreen(n) === 'SWITCHER',
+    await this.tapAndArrive(nodes, { resourceId: identity.opener.resourceId, text: identity.opener.text }, 'open account switcher', (n) => classifyScreen(n) === 'SWITCHER',
       (n) => this.isProfileScreen(n), 'Account switcher did not open');
     for (let page = 0; page < 12; page++) {
       await delay(1200);
@@ -555,8 +608,13 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
         await this.tapNode(row, `switch to @${target}`);
         await this.waitForScreen(async (n) => {
           await this.checkSwitchLogout(n, target);
-          return this.isProfileScreen(n)
-            && (this.find(n, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text || '').trim().toLowerCase() === target;
+          // The switch itself can raise Instagram's human-verification wall (18 Dec, HP-7D73).
+          const wall = humanCheckSubject(n);
+          if (wall) {
+            this.checkpointSubject = wall;
+            throw new InstagramSecurityError('CHECKPOINT', `Instagram asks to confirm a human for @${wall}; finish it on the phone`);
+          }
+          return this.isProfileScreen(n) && profileIdentity(n)?.username.toLowerCase() === target;
         }, `switch to @${target} did not complete`);
         await this.requireSlotFocus();
         return true;
@@ -672,8 +730,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     if (await tr.focusedPackage() !== INSTAGRAM_PACKAGE || !this.isProfileScreen(nodes)
       || nodes.some(n => n.resourceId.includes(':id/igds_headline_') || n.resourceId.endsWith('recycler_view_container_id'))
       || this.isCaptionScreen(nodes) || this.isEditorScreen(nodes) || this.isGalleryScreen(nodes)) return false;
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    const username = title.text.trim().toLowerCase();
+    const username = profileIdentity(nodes)?.username.toLowerCase() ?? '';
     return /^[a-z0-9._]{1,30}$/.test(username) && (!previous || username === previous.toLowerCase())
       && !!tr.screenRaw && profileOverlay(await tr.screenRaw()) === 'clear';
   }
@@ -802,6 +859,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       texts.some((t) => t.trim() === 'create new account'),
     ].filter(Boolean).length;
     if (signals >= 2) return 'LOGIN_REQUIRED';
+    this.checkpointSubject = humanCheckSubject(nodes);
+    if (this.checkpointSubject) return 'CHECKPOINT';
     if (this.stagedReel && this.reelClear(nodes)) return 'OK';
     if (this.reelTarget && this.reelAction(nodes, this.reelTarget.mode)?.kind === this.reelTarget.kind) return 'OK';
     if (this.hasKnownSurface(nodes)) return 'OK';
@@ -815,9 +874,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.openProfileTab(nodes);
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open');
     }
-    const title = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0];
-    const value = (title?.text || title?.contentDesc || '').replace(/^@/, '').trim();
-    return /^[A-Za-z0-9._]{1,30}$/.test(value) ? value : null;
+    return profileIdentity(nodes)?.username ?? null;
   }
 
   /**
@@ -852,8 +909,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       nodes = await this.waitForScreen((n) => this.isProfileScreen(n), 'own profile did not open, cannot reach Create Post');
     }
     if (expectedUsername !== undefined) {
-      const title = this.requireOne(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }, 'own profile username');
-      const current = (title.text || title.contentDesc).trim().replace(/^@/, '').toLowerCase();
+      const current = profileIdentity(nodes)?.username.toLowerCase();
       if (!current || current !== expectedUsername.replace(/^@/, '').toLowerCase()) {
         throw new InstagramScreenExpectationError('Instagram profile changed before Create; review the phone');
       }
@@ -1507,7 +1563,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       }
       last = parsePostCount(this.find(nodes, { resourceId: INSTAGRAM_ID.postCountValue })[0]?.text);
       if (last === before + 1) {
-        const owner = this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text.trim().toLowerCase();
+        const owner = profileIdentity(nodes)?.username.toLowerCase();
         if (!expected?.username || owner !== expected.username.toLowerCase()) return { published: null, detail: 'Profile identity not confirmed after Share' };
         const captionCheck = await this.newestCaptionMatches(expected?.caption, expected?.username, reel, publishBoundaryAt).catch((e: Error) => `caption check failed: ${e.message}`);
         return { published: captionCheck === 'caption matches' ? true : null, detail: `post count ${before} → ${last}; ${captionCheck}` };
@@ -1701,11 +1757,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private async newestReelMatches(profile: UiNode[], tile: UiNode, caption: string, username: string, since: Date): Promise<string> {
     const user = username.toLowerCase();
     const squash = (v: string) => v.replace(/\s+/g, ' ').trim().toLowerCase();
-    const names = this.find(profile, { resourceId: INSTAGRAM_ID.profileFullName }).map(n => n.text.trim()).filter(Boolean);
-    const owners = [user, ...(names.length === 1 ? [names[0].toLowerCase()] : [])];
+    const identity = profileIdentity(profile);
+    const owners = [user, ...(identity?.displayName ? [identity.displayName.toLowerCase()] : [])];
     await this.requireSlotFocus();
     if (!this.isProfileScreen(profile) || this.reelVerificationOverlay(profile) || this.reelDetails(profile)
-        || this.find(profile, { resourceId: INSTAGRAM_ID.usernameTitle })[0]?.text.trim().toLowerCase() !== user
+        || identity?.username.toLowerCase() !== user
         || !owners.some(o => tile.contentDesc.toLowerCase() === `reel dari ${o} di baris 1, kolom 1`)) {
       return 'newest tile is not a confirmed Reel on the expected profile';
     }
@@ -1752,8 +1808,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   }
 
   private isProfileScreen(nodes: UiNode[]): boolean {
-    return this.find(nodes, { resourceId: INSTAGRAM_ID.profileActionBar }).length === 1
-      && this.find(nodes, { resourceId: INSTAGRAM_ID.usernameTitle }).length === 1;
+    return this.find(nodes, { resourceId: INSTAGRAM_ID.profileActionBar }).length === 1 && profileIdentity(nodes) !== null;
   }
 
   private isGalleryScreen(nodes: UiNode[]): boolean {
@@ -1828,6 +1883,13 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private async dump(): Promise<UiNode[]> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const nodes = await this.readWithRatingGuard();
+      if (metaReadySheet(nodes)) {
+        // Informational; never "Tinjau akun". One Back, then it must be gone.
+        if (attempt || await this.transport.focusedPackage() !== INSTAGRAM_PACKAGE) break;
+        await this.transport.pressBack();
+        await this.clock.sleep(1200);
+        continue;
+      }
       const promo = nodes.some(n => /:id\/igds_(promo_dialog_headline|headline_secondary_action_text_button)$/.test(n.resourceId));
       const decline = promo ? setupDecline(nodes) : null;
       // The legitimate Create menu also dims the underlying profile (whose XML remains visible).
