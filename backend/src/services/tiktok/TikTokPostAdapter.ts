@@ -204,8 +204,11 @@ export function gallerySpinner({ width, height, rgba }: RawScreen): boolean {
     const i = (1139 * width + x) * 4;
     return Math.abs(rgba[i] - r) <= 8 && Math.abs(rgba[i + 1] - g) <= 8 && Math.abs(rgba[i + 2] - b) <= 8;
   };
+  // The two dots swap places while animating (18 Dec: all three HP-1 stalls were caught cyan-left).
+  const pink = (x: number) => near(x, 254, 44, 85);
+  const cyan = (x: number) => near(x, 37, 244, 238);
   return [456, 503, 581, 624].every(x => near(x, 54, 58, 65))
-    && near(522, 254, 44, 85) && near(555, 37, 244, 238);
+    && ((pink(522) && cyan(555)) || (cyan(522) && pink(555)));
 }
 
 /** The clickable container of the editor's "Story Anda" button (a tap there publishes a Story). */
@@ -357,9 +360,10 @@ export function promptDismissal(nodes: UiNode[]): { node: UiNode; what: string; 
   if (info) return { node: info, what: 'viewer history sheet', system: false };
   const terms = termsNoticeOk(nodes);
   if (terms) return { node: terms, what: 'terms update notice (owner-approved OK)', system: false };
-  const contacts = nodes.some((n) => visible(n) && /izinkan akses ke kontak Anda|allow access to your contacts/i.test(n.text));
+  // 48.2.3 English (HP-7D73, 18 Dec): "TikTok is more fun with friends. By syncing your phone contacts, ..." [Don't allow][OK].
+  const contacts = nodes.some((n) => visible(n) && /izinkan akses ke kontak Anda|allow access to your contacts|By syncing your phone contacts/i.test(plain(n.text)));
   if (contacts) {
-    const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don't allow)$/i.test(n.text.trim()));
+    const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don['\u2019]t allow)$/i.test(plain(n.text)));
     if (deny.length === 1) return { node: deny[0], what: 'contacts prompt', system: false };
   }
   const shortcut = nodes.some((n) => n.resourceId === `${MIUI_PERMISSION}:id/permission_group_title` && /pintasan ke Layar utama|home screen shortcut/i.test(n.text));
@@ -736,8 +740,17 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
         return profile;
       };
       await checkProfile();
-      await this.transport.warmRelaunch();
-      const restored = await checkProfile();
+      // A warm relaunch did not clear the loader on HP-1 (18 Dec, twice on the same account); a cold start
+      // cleared the related idle-state freeze. Only from the verified empty profile: nothing is open to lose.
+      await this.transport.forceStop();
+      await delay(this.pauseMs);
+      await this.transport.launch();
+      await delay(this.pauseMs * 6);
+      if (!await this.ownsForeground()) throw new InstagramScreenExpectationError('TikTok did not come back to the foreground after a restart');
+      const restored = await this.toProfile();
+      if (ownHandle(restored)?.username.toLowerCase() !== handle) {
+        throw new InstagramScreenExpectationError('TikTok profile changed during gallery recovery');
+      }
       if (gallerySpinner(await this.transport.screenRaw())) throw error;
       await this.openGallery(restored);
     }

@@ -7,7 +7,7 @@ import type { UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { UiDumpUnavailableError } from '../services/instagram/AdbInstagramUiAdapter';
 import { InstagramPublishNotApprovedError } from '../services/instagram/InstagramUiAdapter';
 import {
-  albumRows, classifyTikTokPostScreen, descriptionField, guardStory, optionalSheetClose, promptDismissal, publicPostConfirm, readGrid, resumeBannerRow,
+  albumRows, classifyTikTokPostScreen, descriptionField, gallerySpinner, guardStory, optionalSheetClose, promptDismissal, publicPostConfirm, readGrid, resumeBannerRow,
   isDescriptionHint, switcherRowPoint, TikTokPostAdapter, TikTokUiTransport,
 } from '../services/tiktok/TikTokPostAdapter';
 
@@ -177,6 +177,14 @@ const viewerSheet = [
 ];
 assert.deepStrictEqual([promptDismissal(viewerSheet)!.what, promptDismissal(viewerSheet)!.node.contentDesc], ['viewer history sheet', 'Close']);
 assert.strictEqual(promptDismissal(viewerSheet.slice(1)), null, 'no ✕: nothing pressed (never the switch or Save)');
+// English contacts prompt (HP-7D73 48.2.3, 18 Dec, over the feed after a switch): "Don't allow" only, never OK.
+const contactsEn = [
+  n('', 'Dialog', 'visual_area', 'FrameLayout', false, [155, 900, 925, 1500]),
+  n('TikTok is more fun with friends. By syncing your phone contacts, you can find and get discovered by people you know.', '', 'feq', 'TextView', false, [205, 950, 875, 1250]),
+  n('Don\u2019t allow', '', '', 'Button', true, [155, 1370, 540, 1500]),
+  n('OK', '', '', 'Button', true, [540, 1370, 925, 1500]),
+];
+assert.deepStrictEqual([promptDismissal(contactsEn)!.node.text, promptDismissal(contactsEn)!.what], ['Don\u2019t allow', 'contacts prompt']);
 // Empty description placeholders (48.0.4 Indonesian, 48.2.3 English live 18 Dec) vs typed text.
 assert.ok(isDescriptionHint('Writing a long description can help get 3x more views on average.'));
 assert.ok(isDescriptionHint('Tambahkan deskripsi...'));
@@ -233,6 +241,16 @@ class FakeTransport implements TikTokUiTransport {
     const rgb = x >= 510 && x <= 534 ? [254, 44, 85] : x >= 542 && x <= 569 ? [37, 244, 238] : [54, 58, 65];
     stalled.rgba.set(rgb, (1139 * stalled.width + x) * 4);
   }
+  // Same loader with the dots swapped (live evidence 18 Dec, row 1139: x522 cyan, x555 pink).
+  const swapped = frame(null);
+  for (let x = 440; x <= 640; x++) {
+    const rgb = x >= 510 && x <= 534 ? [37, 244, 238] : x >= 542 && x <= 569 ? [254, 44, 85] : [54, 58, 65];
+    swapped.rgba.set(rgb, (1139 * swapped.width + x) * 4);
+  }
+  assert.ok(gallerySpinner(stalled) && gallerySpinner(swapped), 'both dot phases are the loader');
+  const lone = frame(null);
+  for (let x = 440; x <= 640; x++) lone.rgba.set(x >= 510 && x <= 534 ? [37, 244, 238] : [54, 58, 65], (1139 * lone.width + x) * 4);
+  assert.ok(!gallerySpinner(lone), 'one dot only: not the loader');
   class StalledGallery extends FakeTransport {
     screen = profile('alpha.one', emptyGrid);
     backs = 0; restarts = 0; overlay = true; after = 'alpha.one'; stuck = false;
@@ -243,12 +261,15 @@ class FakeTransport implements TikTokUiTransport {
       else if (this.restarts && !this.stuck) this.screen = [...camera, ...pickerTop('Terbaru')];
     }
     async back() { this.backs++; this.screen = profile('alpha.one', emptyGrid); }
-    async warmRelaunch() { this.restarts++; this.overlay = false; this.screen = profile(this.after, emptyGrid); }
+    // Live 18 Dec: a warm relaunch kept the loader; only a cold start (force-stop + launch) clears it.
+    warm = 0;
+    async warmRelaunch() { this.warm++; }
+    async forceStop() { this.restarts++; this.overlay = false; this.screen = profile(this.after, emptyGrid); }
   }
   const stalledGallery = new StalledGallery();
   await new TikTokPostAdapter(stalledGallery, 1).openCreatePost('alpha.one');
   assert.strictEqual(classifyTikTokPostScreen(stalledGallery.screen), 'PICKER');
-  assert.deepStrictEqual([stalledGallery.backs, stalledGallery.restarts], [1, 1]);
+  assert.deepStrictEqual([stalledGallery.backs, stalledGallery.restarts, stalledGallery.warm], [1, 1, 0]);
   const changed = new StalledGallery(); changed.after = 'beta_two';
   await assert.rejects(new TikTokPostAdapter(changed, 1).openCreatePost('alpha.one'), /profile changed/);
   assert.strictEqual(changed.taps.filter(([x]) => x === 540).length, 1, 'no second Create on a different account');
