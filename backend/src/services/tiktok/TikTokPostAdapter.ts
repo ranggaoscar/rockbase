@@ -39,6 +39,8 @@ import { TIKTOK_PACKAGES } from './tiktokPackages';
  */
 
 const ID = (name: string) => new RegExp(`:id/${name}$`);
+/** True for TikTok's own placeholder in an empty description field (never for text someone typed). */
+export const isDescriptionHint = (text: string) => T.hint.test(text.trim());
 const label = (n: UiNode) => (n.contentDesc || n.text || '').trim();
 const visible = (n: UiNode) => n.bounds.x2 > n.bounds.x1 && n.bounds.y2 > n.bounds.y1;
 const inside = (n: UiNode, x: number, y: number) => x >= n.bounds.x1 && x <= n.bounds.x2 && y >= n.bounds.y1 && y <= n.bounds.y2;
@@ -64,7 +66,8 @@ const T = {
   videoCover: /^(Edit sampul|Edit cover)$/i,
   emptyGrid: /^(Unggah|Upload)$/i,
   videoTab: /^(Video|Videos|Postingan|Posts)$/i,
-  hint: /^(Buat deskripsi|Tambah deskripsi|Tambahkan deskripsi|Add description|Describe your|Write a long description)/i,
+  // Placeholder text read back from the empty field. 48.2.3 English: "Writing a long description can help get 3x more views...".
+  hint: /^(Buat deskripsi|Tambah deskripsi|Tambahkan deskripsi|Add description|Describe your|Writ(e|ing) a long description)/i,
   album: 'RockBase',
 };
 
@@ -307,6 +310,39 @@ export function emailOptInClose(nodes: UiNode[]): UiNode | null {
 }
 
 /**
+ * TikTok terms-update notice (HP-7D73, 48.2.3 English, 18 Dec): "Updates to our Terms" with a single [OK];
+ * system Back does not close it. The owner approved acknowledging this notice on every TikTok account
+ * (18 Dec). Only that exact title, and only the one "OK" button inside the same dialog, is ever pressed.
+ */
+const plain = (s: string) => s.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '').trim();
+const TERMS_NOTICE = /^Updates to our Terms$/;
+export function termsNoticeOk(nodes: UiNode[]): UiNode | null {
+  const title = nodes.find((n) => visible(n) && TERMS_NOTICE.test(plain(n.text)));
+  if (!title) return null;
+  const dialog = nodes.find((n) => isDesc(n, /^Dialog$/) && inside(n, title.center.x, title.center.y));
+  if (!dialog) return null;
+  const oks = nodes.filter((n) => n.clickable && visible(n) && plain(n.text) === 'OK' && inside(dialog, n.center.x, n.center.y));
+  const others = nodes.filter((n) => /Button$/.test(n.className ?? '') && visible(n) && inside(dialog, n.center.x, n.center.y) && plain(n.text) !== 'OK');
+  return oks.length === 1 && !others.length ? oks[0] : null;
+}
+
+/**
+ * Informational sheet over the own profile (HP-7D73, 48.2.3 English, 18 Dec): "Viewer history turned on"
+ * with a Viewer history switch, [Save] and a ✕ in its top-right. Closing it keeps the account's current
+ * setting. Only the ✕ is pressed — never the switch, never Save. Seen on a screenshot only so far: when the
+ * ✕ is not exactly one small control above the title, nothing is pressed (the job stops for review).
+ */
+const INFO_SHEETS = /^(Viewer history turned on)$/;
+export function infoSheetClose(nodes: UiNode[]): UiNode | null {
+  const title = nodes.find((n) => visible(n) && INFO_SHEETS.test(plain(n.text)));
+  if (!title) return null;
+  const closes = nodes.filter((n) => n.clickable && visible(n) && !plain(n.text) && (!n.contentDesc.trim() || isDesc(n, T.close))
+    && n.bounds.x2 - n.bounds.x1 <= 220 && n.bounds.y2 - n.bounds.y1 <= 220
+    && n.bounds.y2 <= title.bounds.y1 && n.bounds.y1 >= title.bounds.y1 - 900 && n.bounds.x1 >= title.bounds.x2 - 40);
+  return closes.length === 1 ? closes[0] : null;
+}
+
+/**
  * Prompts TikTok (or MIUI on its behalf) shows after a post or a switch. Each is matched on its exact
  * wording and answered with its refusal / close control only; nothing is ever allowed or filled in.
  * `system` = drawn by MIUI's permission manager, not by TikTok (focus is on that dialog).
@@ -317,6 +353,10 @@ export function promptDismissal(nodes: UiNode[]): { node: UiNode; what: string; 
   if (sheet) return { node: sheet, what: 'phone number sheet', system: false };
   const email = emailOptInClose(nodes);
   if (email) return { node: email, what: 'e-mail updates prompt', system: false };
+  const info = infoSheetClose(nodes);
+  if (info) return { node: info, what: 'viewer history sheet', system: false };
+  const terms = termsNoticeOk(nodes);
+  if (terms) return { node: terms, what: 'terms update notice (owner-approved OK)', system: false };
   const contacts = nodes.some((n) => visible(n) && /izinkan akses ke kontak Anda|allow access to your contacts/i.test(n.text));
   if (contacts) {
     const deny = nodes.filter((n) => n.clickable && visible(n) && /^(Jangan izinkan|Don't allow)$/i.test(n.text.trim()));
@@ -787,7 +827,7 @@ export class TikTokPostAdapter implements InstagramUiAdapter {
     const field = descriptionField(nodes);
     if (!field) throw new InstagramScreenExpectationError('TikTok description field not found');
     const current = normalizeCaption(field.text);
-    if (current && !T.hint.test(current) && current !== normalizeCaption(caption)) {
+    if (current && !isDescriptionHint(current) && current !== normalizeCaption(caption)) {
       throw new InstagramScreenExpectationError('TikTok description already holds other text; review the phone');
     }
     if (current !== normalizeCaption(caption)) {

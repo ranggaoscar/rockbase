@@ -8,7 +8,7 @@ import { UiDumpUnavailableError } from '../services/instagram/AdbInstagramUiAdap
 import { InstagramPublishNotApprovedError } from '../services/instagram/InstagramUiAdapter';
 import {
   albumRows, classifyTikTokPostScreen, descriptionField, guardStory, optionalSheetClose, promptDismissal, publicPostConfirm, readGrid, resumeBannerRow,
-  switcherRowPoint, TikTokPostAdapter, TikTokUiTransport,
+  isDescriptionHint, switcherRowPoint, TikTokPostAdapter, TikTokUiTransport,
 } from '../services/tiktok/TikTokPostAdapter';
 
 const P = 'com.ss.android.ugc.trill:id/';
@@ -155,6 +155,32 @@ const publicDialog = [
 assert.strictEqual(publicPostConfirm(publicDialog)!.text, 'Posting Sekarang');
 assert.strictEqual(publicPostConfirm(contactsPrompt), null);
 assert.strictEqual(promptDismissal(publicDialog), null, 'the publish confirmation is never refused or closed as a prompt');
+// Terms-update notice (live dump HP-7D73 48.2.3, 18 Dec): owner-approved single OK inside the dialog only.
+const termsNotice = [
+  n('', '', '', 'FrameLayout', true, [0, 0, 1080, 2460]),
+  n('', 'Dialog', 'visual_area', 'FrameLayout', false, [155, 912, 925, 1522]),
+  n('\u200bUpdates to our Terms ', '', '', 'TextView', true, [205, 978, 875, 1047]),
+  n("\u200bOn 14 January 2027 we're updating our \u200eTerms of Service and \u200ePrivacy Policy", '', '', 'TextView', true, [205, 1080, 875, 1340]),
+  n('OK', '', '', 'Button', true, [155, 1391, 925, 1522]),
+];
+assert.deepStrictEqual([promptDismissal(termsNotice)!.node.text, promptDismissal(termsNotice)!.what], ['OK', 'terms update notice (owner-approved OK)']);
+assert.strictEqual(promptDismissal([...termsNotice, n('Decline', '', '', 'Button', true, [155, 1300, 925, 1390])]), null, 'a second choice in the dialog: nothing pressed');
+assert.strictEqual(promptDismissal([termsNotice[0], termsNotice[2], termsNotice[4]]), null, 'no dialog container: nothing pressed');
+assert.strictEqual(promptDismissal([termsNotice[1], n('Updates to our Privacy Policy', '', '', 'TextView', true, [205, 978, 875, 1047]), termsNotice[4]]), null, 'other titles are not acknowledged');
+// "Viewer history turned on" sheet (layout from a live screenshot, 18 Dec): ✕ only, never the switch or Save.
+const viewerSheet = [
+  n('', 'Close', '', 'ImageView', true, [920, 540, 1020, 640]),
+  n('Viewer history turned on', '', '', 'TextView', false, [250, 1080, 830, 1270]),
+  n('Viewer history', '', '', 'TextView', false, [80, 1860, 400, 1920]),
+  n('', '', '', 'Switch', true, [900, 1850, 1000, 1930]),
+  n('Save', '', '', 'Button', true, [80, 2040, 1000, 2160]),
+];
+assert.deepStrictEqual([promptDismissal(viewerSheet)!.what, promptDismissal(viewerSheet)!.node.contentDesc], ['viewer history sheet', 'Close']);
+assert.strictEqual(promptDismissal(viewerSheet.slice(1)), null, 'no ✕: nothing pressed (never the switch or Save)');
+// Empty description placeholders (48.0.4 Indonesian, 48.2.3 English live 18 Dec) vs typed text.
+assert.ok(isDescriptionHint('Writing a long description can help get 3x more views on average.'));
+assert.ok(isDescriptionHint('Tambahkan deskripsi...'));
+assert.ok(!isDescriptionHint('Armany Grey.'), 'a real caption is never treated as a placeholder');
 // E-mail updates opt-in over the For You feed (live dump 18 Dec): only the unlabeled ✕, never the primary.
 const emailOptIn = [
   n('', '', 'touch_outside', 'View', true, [0, 0, 1080, 2168]),
