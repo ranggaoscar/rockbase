@@ -27,15 +27,15 @@ const wib = (hh: number, mm = 0, day = 15) => new Date(Date.UTC(2026, 11, day, h
 const seq = (values: number[]) => { let i = 0; return () => values[i++ % values.length]; };
 
 function pureTests() {
-  // cepat: 10 posts from 09:00 WIB → every step is the 4 min session estimate + a 1–3 min pause.
+  // cepat: 10 posts from 09:00 WIB → every step is the 4 min session estimate + a 20–60 s pause.
   const plan = planPhoneQueue(10, { pace: 'cepat', start: wib(9), random: seq([0, 0.5, 1, 0.25, 0.75]) });
   assert.equal(plan.length, 10);
   for (let i = 1; i < plan.length; i++) {
     const step = plan[i].getTime() - plan[i - 1].getTime();
-    assert.ok(step >= 5 * MIN && step <= 7 * MIN, `cepat step ${step / MIN} min`);
+    assert.ok(step >= 4 * MIN + 20_000 && step <= 5 * MIN, `cepat step ${step / MIN} min`);
   }
   const span = (plan[9].getTime() - plan[0].getTime()) / MIN;
-  assert.ok(span >= 45 && span <= 63, `10 accounts span ${span} min (≈1 hour)`);
+  assert.ok(span >= 38 && span <= 46, `10 accounts span ${span} min (≈ 45 min)`);
   const normal = planPhoneQueue(18, { pace: 'normal', start: wib(9), random: () => 0.5 });
   assert.ok((normal[17].getTime() - normal[0].getTime()) / MIN <= 3.5 * 60, '18 accounts on normal fit in ~3 hours');
 
@@ -47,7 +47,7 @@ function pureTests() {
     assert.ok(hour >= 8 && hour < 22, `planned ${at.toISOString()} inside 08–22 WIB`);
   }
   assert.ok(late[late.length - 1] >= wib(8, 0, 16), 'the rest of a late batch moves to tomorrow morning');
-  console.log('PASS plan: cepat ≈ 5–7 min per account, 10 accounts ≈ 1 h, active hours respected, evening spill to next morning');
+  console.log('PASS plan: cepat ≈ 4.5–5 min per account, 10 accounts ≈ 45 min, active hours respected, evening spill to next morning');
 
   const pace = PHONE_PACES.cepat;
   const base = { jobId: 'job-a', pace, notBefore: null, lastSessionEndAt: null, lastPublishAt: null, accountPostsToday: 0 };

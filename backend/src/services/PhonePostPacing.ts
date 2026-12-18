@@ -5,9 +5,13 @@
  * how long it looks around. Plan time spreads a batch over the active window; run time re-checks the
  * same rules against what really happened on the device (sessions overrun, operators intervene).
  *
- *   cepat  : 1–3 min pause between accounts → roughly one post every 5–8 min per phone (default)
+ *   cepat  : 20–60 s pause between accounts → roughly one post every 4.5–5.5 min per phone (default)
  *   normal : 3–8 min                         → roughly every 8–13 min
  *   santai : 10–20 min                       → roughly every 15–25 min
+ *
+ * Measured on 23 successful phone jobs (18 Dec): warm-up averaged 110 s and linger 48 s, almost half of
+ * a 5.6 min session. The cepat profile now keeps both short but still present (30–60 s / 10–25 s), and
+ * the hard 4-minute floor between two publications from one phone is unchanged.
  *
  * One Share attempt per account per WIB day. Paced jobs additionally run 08:00–22:00 WIB with no
  * two publications from the same phone less than MIN_POST_SPACING_MS apart.
@@ -30,7 +34,7 @@ export interface PaceProfile {
 
 const MIN = 60_000;
 export const PHONE_PACES: Record<PhonePace, PaceProfile> = {
-  cepat: { gapMs: [1 * MIN, 3 * MIN], warmupMs: [60_000, 120_000], lingerMs: [20_000, 45_000], sessionEstimateMs: 4 * MIN },
+  cepat: { gapMs: [20_000, 60_000], warmupMs: [30_000, 60_000], lingerMs: [10_000, 25_000], sessionEstimateMs: 4 * MIN },
   normal: { gapMs: [3 * MIN, 8 * MIN], warmupMs: [60_000, 180_000], lingerMs: [30_000, 90_000], sessionEstimateMs: 5 * MIN },
   santai: { gapMs: [10 * MIN, 20 * MIN], warmupMs: [120_000, 240_000], lingerMs: [45_000, 120_000], sessionEstimateMs: 6 * MIN },
 };
