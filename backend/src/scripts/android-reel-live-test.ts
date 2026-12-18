@@ -16,7 +16,7 @@ import { inflateSync } from 'node:zlib';
 import {
   AdapterClock, AdbInstagramUiAdapter, InstagramUiTransport, parseInputTarget, parseUiXml, RawScreen, UiNode,
 } from '../services/instagram/AdbInstagramUiAdapter';
-import { InstagramAboutReelError } from '../services/instagram/InstagramUiAdapter';
+import { InstagramAboutReelError, InstagramReelReviewError } from '../services/instagram/InstagramUiAdapter';
 
 const F = path.join(__dirname, 'fixtures', 'instagram-458');
 const xml = async (name: string) => parseUiXml(await fsp.readFile(path.join(F, name), 'utf8'));
@@ -146,6 +146,32 @@ async function main() {
     if (saved.mode === undefined) delete process.env.ANDROID_REEL_PUBLISH_MODE; else process.env.ANDROID_REEL_PUBLISH_MODE = saved.mode;
   }
   console.log('PASS Tentang Reels: Bagikan only with allow_meta_ai (+ audio sheet), other modes stop at Selanjutnya');
+
+  // ── 3b. "Reel baru" whose preview is not exposed to accessibility (live 18 Dec, HP-1) ──
+  const noPreview = await xml('reel-details-no-preview.xml');
+  try {
+    process.env.ANDROID_PUBLISH_APPROVED = 'true';
+    process.env.ANDROID_REEL_PUBLISH_MODE = 'allow_meta_ai';
+    const phone = new Phone(() => noPreview);
+    const built = adapterFor(phone);
+    built.stagedReel = 'video';
+    built.reelComposed = true;
+    assert.equal(await built.reachPublishBoundary('allow_meta_ai'), 'direct', 'composer built by this session: direct Share target');
+    assert.equal(phone.taps.length, 0, 'nothing tapped while finding the target');
+    const foreign = adapterFor(new Phone(() => noPreview));
+    foreign.stagedReel = 'video';
+    await assert.rejects(foreign.reachPublishBoundary('allow_meta_ai'), (e: unknown) => e instanceof InstagramReelReviewError, 'not built here: stop');
+    const preview = (y: number) => ({ ...noPreview.find(n => n.resourceId.endsWith('/content_view'))!, contentDesc: 'Pratinjau', clickable: false,
+      bounds: { x1: 337, y1: y, x2: 744, y2: y + 300 }, center: { x: 540, y: y + 150 } });
+    const twice = adapterFor(new Phone(() => [...noPreview, preview(300), preview(700)]));
+    twice.stagedReel = 'video';
+    twice.reelComposed = true;
+    await assert.rejects(twice.reachPublishBoundary('allow_meta_ai'), (e: unknown) => e instanceof InstagramReelReviewError, 'two previews: stop');
+  } finally {
+    process.env.ANDROID_PUBLISH_APPROVED = saved.approved;
+    if (saved.mode === undefined) delete process.env.ANDROID_REEL_PUBLISH_MODE; else process.env.ANDROID_REEL_PUBLISH_MODE = saved.mode;
+  }
+  console.log('PASS Reel baru without an exposed preview: direct only for a composer this session built');
 
   // ── 4. Discard an unshared Reel through the recorded alert rendering, back to the profile ──
   {

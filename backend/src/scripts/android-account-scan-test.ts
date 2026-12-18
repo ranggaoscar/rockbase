@@ -6,7 +6,7 @@
 import assert from 'assert';
 import { readFileSync } from 'fs';
 import * as path from 'path';
-import { humanCheckSubject, metaReadySheet, parseUiXml, profileIdentity, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
+import { humanCheckSubject, metaReadySheet, parseUiXml, profileIdentity, recordAudioPrompt, UiNode } from '../services/instagram/AdbInstagramUiAdapter';
 import { classifyScreen, parseSwitcher, InstagramAccountScanner, ScanTransport } from '../services/instagram/InstagramAccountScanner';
 import { instagramSystemAccounts, slotIssue } from '../services/AccountScanService';
 import { swipeArgs, tapArgs } from '../services/androidTouch';
@@ -41,6 +41,18 @@ assert.strictEqual(profileIdentity(prominent.map((n) => /full_name_above_vanity$
 assert.strictEqual(humanCheckSubject(fx('human-check')), 'other.fixture');
 assert.strictEqual(classifyScreen(fx('human-check')), 'UNKNOWN', 'the scanner never treats it as a profile');
 assert.strictEqual(humanCheckSubject(fx('own-profile-u0')), null);
+
+// Microphone prompts over the Reel editor (live 18 Dec): recognised so the job stops; RockBase never picks a permission.
+{
+  const b = (y: number) => ({ x1: 140, y1: y, x2: 940, y2: y + 110 });
+  const node = (text: string, y: number, clickable = true): UiNode => ({ text, contentDesc: '', resourceId: '', className: 'android.widget.Button',
+    clickable, enabled: true, selected: false, bounds: b(y), center: { x: 540, y: y + 55 } } as UiNode);
+  const mic = [node('Izinkan Instagram merekam audio?', 700, false), node('Saat aplikasi digunakan', 900), node('Hanya kali ini', 1020), node('Jangan izinkan', 1140)];
+  assert.ok(recordAudioPrompt(mic), 'system microphone dialog');
+  assert.ok(recordAudioPrompt([node('Izinkan Instagram Mengakses Kamera dan Mikrofon Anda', 1118, false)]), "Instagram's own sheet after a deny");
+  assert.ok(!recordAudioPrompt(mic.slice(1)), 'buttons alone: not the dialog');
+  assert.ok(!recordAudioPrompt([node('Izinkan Instagram mengakses kontak?', 700, false), ...mic.slice(1)]), 'another permission');
+}
 
 // Touch: every gesture first pokes user activity (a dimmed phone drops the first touch), taps are a short press.
 assert.deepStrictEqual(tapArgs(100.4, 2264.6, () => 0.5), ['input', 'keyevent', 'KEYCODE_UNKNOWN', ';', 'input', 'swipe', '100', '2265', '100', '2265', '95']);

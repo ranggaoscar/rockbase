@@ -346,6 +346,19 @@ export function humanCheckSubject(nodes: UiNode[]): string | null {
   return null;
 }
 
+/**
+ * System dialog "Izinkan Instagram merekam audio?" over the Reel editor (live 18 Dec, HP-7D73 Dual app, a slot
+ * where Instagram never had the microphone). Denying it leaves Instagram's own "allow camera and microphone"
+ * sheet over the editor (no way forward), and allowing changes the phone's permissions: neither is RockBase's
+ * call. Recognised only, so the job stops with a clear message.
+ */
+export function recordAudioPrompt(nodes: UiNode[]): boolean {
+  const shown = (n: UiNode) => n.bounds.x2 > n.bounds.x1 && n.bounds.y2 > n.bounds.y1;
+  const text = (n: UiNode) => (n.text || n.contentDesc).replace(/\s+/g, ' ').trim();
+  return nodes.some(n => shown(n) && /^(Izinkan Instagram merekam audio\?|Allow Instagram to record audio\?)$/i.test(text(n)))
+    || nodes.some(n => shown(n) && /^Izinkan Instagram Mengakses Kamera dan Mikrofon Anda$/i.test(text(n)));
+}
+
 /** "Akun Meta Anda sudah siap" sheet over the feed (only button: Tinjau akun). One Back closes it (live 18 Dec, HP-1). */
 export function metaReadySheet(nodes: UiNode[]): boolean {
   const label = (n: UiNode) => (n.text || n.contentDesc).trim();
@@ -555,6 +568,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
   private aboutPending = false;
   /** Set before the approved Reel Share tap: from then on the composer is never discarded. */
   private reelShareTapped = false;
+  /** Set once this session selected the staged Reel and typed its caption on the current composer. */
+  private reelComposed = false;
   /** Username named by the last human-verification wall seen by detectSecurityState. */
   checkpointSubject: string | null = null;
 
@@ -932,6 +947,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
    */
   async selectStagedImage(remotePath: string): Promise<InstagramImageSelection> {
     this.stagedReel = undefined;
+    this.reelComposed = false;
     this.aboutPending = false;
     this.reelShareTapped = false;
     this.reelTarget = undefined;
@@ -1189,7 +1205,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
 
   private async enterReelCaption(lines: string[]) {
     // Some IG 458 accounts skip the editor. Never treat the details CTA as editor Next.
-    let nodes = await this.waitForScreen(n => this.reelEditor(n) || this.reelDetails(n), 'Reel editor not recognized');
+    let nodes = await this.waitForScreen(n => {
+      if (recordAudioPrompt(n)) {
+        throw new InstagramScreenExpectationError('Instagram meminta izin mikrofon di slot ini. Izinkan atau tolak manual di HP; RockBase tidak memilih izin.');
+      }
+      return this.reelEditor(n) || this.reelDetails(n);
+    }, 'Reel editor not recognized');
     if (!this.reelDetails(nodes)) {
       await this.reelTap(this.reelNode(nodes, 'clips_right_action_button', 'Berikutnya'), 'Reel editor Next');
       nodes = await this.waitForScreen(n => this.reelDetails(n), 'Reel details not recognized');
@@ -1219,6 +1240,8 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     await this.typeCaptionLines(lines);
     await this.reelTap(this.reelDone(await this.dump()), 'close Reel caption editor');
     await this.waitForScreen(n => this.reelClear(n), 'Reel caption editor still open');
+    // This session selected the staged video and typed the caption on this composer.
+    this.reelComposed = true;
   }
 
   private reelAction(nodes: UiNode[], mode: ReelPublish) {
@@ -1227,7 +1250,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       && node.bounds.x2 > node.bounds.x1 && node.bounds.y2 - node.bounds.y1 >= 40;
     if (this.reelClear(nodes)) {
       const node = this.reelNode(nodes, 'share_button', 'Bagikan');
-      if (node && visible(node) && this.find(nodes, { contentDesc: 'Pratinjau' }).length === 1
+      // Anchor: the preview. Some accounts do not expose it to accessibility even when it is on screen (18 Dec,
+      // HP-1); then only a composer this session built itself (staged video selected, caption typed) qualifies.
+      const previews = this.find(nodes, { contentDesc: 'Pratinjau' }).length;
+      const anchored = previews === 1 || (previews === 0 && this.reelComposed && !!this.reelNode(nodes, 'scroll_view'));
+      if (node && visible(node) && anchored
           && !nodes.some(n => n !== node && n.clickable && /bagikan|share/i.test(n.contentDesc + n.text))) {
         return { kind: 'direct' as const, node };
       }
@@ -1256,6 +1283,17 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     this.reelTarget = undefined;
     let nodes = await this.dump();
     if (!this.reelClear(nodes)) throw new InstagramReelReviewError(false);
+    // A long caption leaves "Reel baru" scrolled down: the preview (the anchor for a direct Share) is off screen
+    // and Compose drops it from the dump (18 Dec, HP-1). Scroll the page back to the top, at most 2 swipes.
+    for (let s = 0; s < 2 && this.transport.swipe && !this.find(nodes, { contentDesc: 'Pratinjau' }).length; s++) {
+      const view = this.reelNode(nodes, 'scroll_view');
+      if (!view || view.bounds.y2 - view.bounds.y1 < 600) break;
+      const x = Math.round((view.bounds.x1 + view.bounds.x2) / 2);
+      await this.transport.swipe(x, view.bounds.y1 + 250, x, view.bounds.y2 - 150, 450);
+      await this.clock.sleep(900);
+      nodes = await this.dump();
+      if (!this.reelClear(nodes)) throw new InstagramReelReviewError(false);
+    }
     const next = this.reelNode(nodes, 'share_button', 'Selanjutnya');
     if (next && !next.text && !nodes.some(n => /bagikan|share/i.test(n.contentDesc + n.text) && n.clickable)) {
       await this.reelTap(next, 'Reel Next');
