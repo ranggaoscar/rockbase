@@ -10,6 +10,8 @@ type Job = {
   jobId: string; username: string; phone: string; phoneId: string; phoneStatus: string; slot: string
   loginRequired: boolean; status: string; verificationResult: string | null; mediaKind: 'PHOTO' | 'REEL'
   notBefore: string | null; crossed: boolean; waiting: boolean
+  /** Null when the operator may queue this post again; otherwise why not. */
+  retryBlock?: string | null
   reconcile?: { state: 'pending' | 'exhausted' | 'confirmed'; manual?: boolean; attempts: number; limit: number; nextAt: string | null } | null
   draft?: 'discarded' | 'saved' | null
 }
@@ -100,6 +102,7 @@ export default function CampaignMonitor() {
   const [open, setOpen] = useState(false)
   const [filter, setFilter] = useState<keyof typeof filters>('Semua')
   const [confirmation, setConfirmation] = useState<{ action: Action; batch: Campaign }>()
+  const [retrying, setRetrying] = useState<Job>()
   const request = useRef(0)
   const lock = useRef(false)
   const batch = view?.selected?.key === key ? view.selected : null
@@ -143,6 +146,21 @@ export default function CampaignMonitor() {
     } finally { setConfirmation(undefined); lock.current = false; setBusy(false) }
   }
 
+  async function applyRetry(job: Job) {
+    if (!batch || lock.current || error) return
+    lock.current = true
+    ++request.current
+    setBusy(true); setNotice('')
+    try {
+      const { data } = await api.post<{ message?: string }>(`${endpoint}/${encodeURIComponent(key)}/retry/${encodeURIComponent(job.jobId)}`,
+        { confirm: 'retry' }, { timeout: 15000 })
+      setNotice(data.message ?? 'Posting masuk antrean lagi.')
+    } catch (err) {
+      const reason = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
+      setNotice(reason ?? 'Kirim ulang belum berhasil. Periksa status terbaru.')
+    } finally { setRetrying(undefined); lock.current = false; setBusy(false); setReload(n => n + 1) }
+  }
+
   const jobs = batch?.plan ?? []
   const phones = new Map<string, Job[]>()
   for (const j of jobs) {
@@ -155,6 +173,7 @@ export default function CampaignMonitor() {
   const active = jobs.filter(running).length
   const queued = jobs.filter(j => j.status === 'QUEUED').length
   const skipped = jobs.filter(filters.Dilewati).length
+  const retryable = jobs.filter(j => j.retryBlock === null).length
   // These totals partition the jobs. The filters below can overlap (e.g. missing + skipped).
   const attention = jobs.length - done - active - paused - queued - skipped
   const confirmResume = confirmation?.action === 'resume'
@@ -184,12 +203,19 @@ export default function CampaignMonitor() {
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={() => setConfirmation(undefined)}>Batal</Button>
           <Button disabled={busy} variant={confirmResume && confirmation.batch.publishApproved ? 'ember' : 'default'} onClick={apply}>{busy ? 'Menyimpan…' : confirmResume ? 'Ya, lanjutkan antrean' : 'Ya, jeda'}</Button></div>
       </div>}
+      {retrying && <div className="mt-3 space-y-3 rounded-lg bg-secondary p-3 text-sm" role="group" aria-label="Konfirmasi kirim ulang">
+        <p className="break-all"><strong>@{retrying.username}</strong> · {retrying.phone}</p>
+        <p>Kirim ulang posting ini? RockBase mengantrekan satu percobaan baru dengan konten yang sama. Jatah tetap satu kali Bagikan per akun per hari.</p>
+        <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={() => setRetrying(undefined)}>Batal</Button>
+          <Button disabled={busy} onClick={() => applyRetry(retrying)}>{busy ? 'Menyimpan…' : 'Ya, kirim ulang'}</Button></div>
+      </div>}
       <div role="group" aria-label="Progres posting" className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm tabular-nums">
         <strong>{done}/{jobs.length} selesai</strong><span>{phones.size} HP</span>
         {active > 0 && <span className="text-sky-300">{active} diproses</span>}
         <span>{queued} antre</span>
         {paused > 0 && <span>{paused} dijeda</span>}
         <span>{skipped} dilewati</span>
+        {retryable > 0 && <span className="text-amber-300">{retryable} bisa dikirim ulang</span>}
         {attention > 0 && <span className="text-amber-300">{attention} perlu tindakan</span>}
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm">
@@ -212,7 +238,11 @@ export default function CampaignMonitor() {
             </div>
             <ul className="divide-y divide-border">{visible.map(j => <li key={j.jobId} className="grid items-center gap-x-3 gap-y-1 px-1 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_10rem] sm:px-3">
               <div className="min-w-0"><span className="break-all text-base font-medium">@{j.username}</span><span className="block text-muted-foreground">{j.slot} · {mediaLabel(j, batch)}</span></div>
-              <div className={cn(review(j) || j.loginRequired ? 'text-amber-300' : j.status === 'COMPLETED' ? 'text-primary' : running(j) && 'text-sky-300')}>{label(j)}{j.loginRequired && <strong className="block font-medium">Perlu login ulang</strong>}</div>
+              <div className={cn(review(j) || j.loginRequired ? 'text-amber-300' : j.status === 'COMPLETED' ? 'text-primary' : running(j) && 'text-sky-300')}>{label(j)}{j.loginRequired && <strong className="block font-medium">Perlu login ulang</strong>}
+                {j.retryBlock === null && <Button size="sm" variant="outline" className="mt-1 h-7 px-2 text-xs" disabled={busy || error}
+                  onClick={() => { setNotice(''); setConfirmation(undefined); setRetrying(j) }}>Kirim ulang</Button>}
+                {j.retryBlock && ['FAILED', 'INTERRUPTED', 'NEEDS_ATTENTION', 'SKIPPED'].includes(j.status) && !j.loginRequired
+                  && <span className="block text-xs text-muted-foreground">{j.retryBlock}</span>}</div>
               <span className="text-muted-foreground sm:text-right">{j.notBefore ? `Jadwal ${time.format(new Date(j.notBefore))} WIB` : 'Tanpa jadwal'}</span>
             </li>)}</ul>
           </section>

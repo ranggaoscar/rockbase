@@ -8,7 +8,7 @@ import { AndroidDeviceLeaseService } from '../services/AndroidDeviceLeaseService
 import { PhysicalDeviceService } from '../services/PhysicalDeviceService';
 import { AccountScanService } from '../services/AccountScanService';
 import { AccountMappingService } from '../services/AccountMappingService';
-import { campaignMonitor, controlCampaign, validCampaignKey } from '../services/PhoneCampaignService';
+import { campaignMonitor, controlCampaign, retryPhonePost, validCampaignKey } from '../services/PhoneCampaignService';
 import { phoneScreenOff } from '../services/PhoneScreenOff';
 import { scrcpyMirror } from '../services/ScrcpyMirrorService';
 
@@ -63,6 +63,23 @@ for (const action of ['pause', 'resume'] as const) {
     } catch (error) { failure(res, error); }
   });
 }
+
+// Operator retry for a post that stopped without crossing Share. The server re-checks the day's
+// guard rails (Share once, kept draft, work in flight, retry cap) before queueing anything.
+router.post('/campaigns/:key/retry/:jobId', async (req, res) => {
+  const key = req.params.key;
+  if (!validCampaignKey(key) || !req.is('application/json') || req.body?.confirm !== 'retry') {
+    res.status(400).json({ error: 'Invalid retry confirmation' }); return;
+  }
+  try {
+    const job = await prisma.androidJob.findUnique({ where: { id: req.params.jobId }, select: { batchId: true, type: true } });
+    if (!job || job.batchId !== `agent-batch:${key}` || job.type !== 'ANDROID_IMAGE_POST') {
+      res.status(404).json({ error: 'Post not found in this campaign' }); return;
+    }
+    const result = await retryPhonePost(prisma, req.params.jobId);
+    res.status(result.code).json(result.body);
+  } catch (error) { failure(res, error); }
+});
 
 router.get('/tooling', async (_req, res) => {
   const tooling = await androidRuntime.tooling();

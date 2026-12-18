@@ -400,6 +400,13 @@ is earliest planned start (WIB), not publication time. The UI refreshes about ev
 send `{"confirm":"resume","revision":"<selected.revision>"}`. A changed paused set or publish mode
 returns 409: read the current state and confirm again. Resume can release due approved photos and opted-in Reels;
 it does not grant approval, replay terminal work or start a stopped backend.
+`POST /api/android/devices/campaigns/:key/retry/:jobId` with `{"confirm":"retry"}` queues one fresh
+attempt for a post that stopped without pressing Share (failed, interrupted, needs attention or
+skipped), using the same account, caption and media. The server re-checks the day's guard rails and
+answers 409 with a plain reason when the post may not be sent again: Share already crossed today,
+the account already used its Share, a draft may still be on the phone, work is in flight, or the
+per-day retry cap (`PHONE_RETRY_MAX_PER_DAY`, default 3) is reached. Each plan entry carries
+`retryBlock` (null = the "Kirim ulang" button may offer this post; a string = why not).
 
 Behaviour an agent can rely on:
 
