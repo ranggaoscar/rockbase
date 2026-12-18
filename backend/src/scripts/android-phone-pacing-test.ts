@@ -16,7 +16,7 @@ import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PrismaClient } from '@prisma/client';
-import { AndroidScheduler } from '../services/AndroidScheduler';
+import { accountScanDecision, AndroidScheduler } from '../services/AndroidScheduler';
 import { decidePacing, gapForJob, MIN_POST_SPACING_MS, PHONE_PACES, planPhoneQueue, wibDayStart } from '../services/PhonePostPacing';
 import { InstagramAndroidWorker } from '../services/instagram/InstagramAndroidWorker';
 import { InstagramPublishExpectation, InstagramSecurityState, InstagramUiAdapter } from '../services/instagram/InstagramUiAdapter';
@@ -67,6 +67,19 @@ function pureTests() {
   assert.ok(spacing.action === 'wait' && spacing.until.getTime() === wib(10).getTime() - MIN + MIN_POST_SPACING_MS, 'hard floor between two posts from one phone');
   assert.equal(wibDayStart(wib(0, 30)).getTime(), wib(0, 0).getTime(), 'WIB day boundary is 00:00 WIB');
   console.log('PASS gate: active hours, scheduled slot, 1/day limit, stable per-job pause, 4-minute floor between posts');
+
+  // Account scan before a phone's first post of the window (accounts added/removed by hand).
+  const t = wib(8).getTime();
+  const H = 3_600_000;
+  const decide = (lastScanAt: Date | null, scan: { state: string; startedAt: string } | null, maxAgeHours = 6) => accountScanDecision({ lastScanAt, scan, now: t, maxAgeHours });
+  assert.equal(decide(null, null), 'start', 'never scanned: scan first');
+  assert.equal(decide(new Date(t - 7 * H), null), 'start', 'yesterday\'s scan is stale');
+  assert.equal(decide(new Date(t - 1 * H), null), 'fresh');
+  assert.equal(decide(null, { state: 'running', startedAt: new Date(t - 30_000).toISOString() }), 'scanning');
+  assert.equal(decide(null, { state: 'failed', startedAt: new Date(t - 10 * MIN).toISOString() }), 'attempted', 'a failed scan does not loop or block posting');
+  assert.equal(decide(null, { state: 'failed', startedAt: new Date(t - 7 * H).toISOString() }), 'start', 'next window tries again');
+  assert.equal(decide(null, null, 0), 'fresh', '0 hours turns the scan off');
+  console.log('PASS account scan gate: stale/never → scan, running → wait, one attempt per window, can be turned off');
 }
 
 // ── DB-backed: scheduler gate + worker session ──
@@ -140,6 +153,42 @@ async function schedulerTests() {
   await scheduler.run(unpaced.id).catch(() => undefined);
   assert.ok(calls.includes('resolveSerial'), 'an unpaced job goes straight to the device path');
   console.log(`PASS scheduler: future slot waits with retryAt, second attempt today skipped, pause after previous account (${inWindow ? 'in' : 'outside'} active hours), unpaced jobs still respect the cap`);
+
+  // Physical phone, stale inventory: scan once (scan's own lease), wait, then a removed profile is skipped.
+  await prisma.androidAppAccount.deleteMany({});
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { kind: 'PHYSICAL', lastAccountScanAt: null, status: 'READY', lastError: null, leaseOwner: null, leaseJobId: null, leaseExpiresAt: null } });
+  const scanCalls: string[] = [];
+  let scanState: { state: 'running' | 'done' | 'failed'; startedAt: string } | null = null;
+  scheduler.accountScans = {
+    status: () => scanState,
+    start: async (id: string, by: string) => { scanCalls.push(`${id}:${by}`); scanState = { state: 'running', startedAt: new Date().toISOString() }; },
+  };
+  const e = await account('pace_e');
+  const scanFirst = await job(e.id, 'scan-first');
+  const before = calls.length;
+  const first = await scheduler.run(scanFirst.id);
+  assert.equal(first.status, 'WAITING');
+  assert.match(first.reason || '', /Checking which accounts/);
+  assert.equal(scanCalls.length, 1);
+  assert.equal((await scheduler.run(scanFirst.id)).status, 'WAITING', 'still scanning: wait, no second scan');
+  assert.equal(scanCalls.length, 1);
+  assert.equal(calls.length, before, 'no device work while the scan runs');
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: new Date() } });
+  scanState = { state: 'done', startedAt: scanState!.startedAt };
+  await prisma.androidAppAccount.create({ data: { deviceId, platform: 'Instagram', androidUserId: 0, username: 'pace_e', missingSince: new Date() } });
+  const gone = await scheduler.run(scanFirst.id);
+  assert.equal(gone.status, 'SKIPPED');
+  assert.equal((await prisma.androidJob.findUnique({ where: { id: scanFirst.id } }))!.verificationResult, 'ACCOUNT_MISSING', 'removed by hand: skipped, never posted');
+  // A scan that could not start (phone busy) does not block: the normal path (lease wait) takes over.
+  await prisma.androidDevice.update({ where: { id: deviceId }, data: { lastAccountScanAt: null, status: 'READY', lastError: null } });
+  scanState = null;
+  scheduler.accountScans = { status: () => null, start: async () => { throw new Error('Phone is busy with another job or the operator'); } };
+  const f = await account('pace_f');
+  const busy = await job(f.id, 'scan-busy');
+  await scheduler.run(busy.id).catch(() => undefined);
+  assert.ok(calls.length > before, 'scan refused: the job continues on its normal path');
+  scheduler.accountScans = null;
+  console.log('PASS pre-post account scan: one scan per stale phone, wait while running, removed profile skipped, busy phone not blocked');
 }
 
 class SessionAdapter implements InstagramUiAdapter {
