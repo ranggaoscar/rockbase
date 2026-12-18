@@ -151,6 +151,8 @@ export interface InstagramUiTransport {
   pressEnter?(): Promise<void>;
   /** Optional: raw RGBA framebuffer, for controls Instagram draws outside the accessibility tree. */
   screenRaw?(): Promise<RawScreen>;
+  /** Optional: cold-restart this slot's Instagram app (force-stop, then launch). */
+  restartInstagram?(): Promise<void>;
   /** Optional: read / write the three global animation scales (window, transition, animator). */
   animationScales?(): Promise<string[]>;
   setAnimationScales?(values: string[]): Promise<void>;
@@ -185,6 +187,13 @@ class AdbInstagramUiTransport implements InstagramUiTransport {
   async launchInstagram(): Promise<void> {
     // launchApp throws when the official app is not installed or does not start.
     await androidRuntime.launchApp(this.serial, INSTAGRAM_PACKAGE, this.userId);
+  }
+
+  async restartInstagram(): Promise<void> {
+    // Cold start: a warm relaunch resumes the same stuck loading skeleton.
+    await this.run(['shell', 'am', 'force-stop', '--user', String(this.userId), INSTAGRAM_PACKAGE]).catch(() => '');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await this.launchInstagram();
   }
 
   async focusedPackage(): Promise<string | null> {
@@ -404,6 +413,25 @@ function profileOverlay({ width, height, rgba }: RawScreen): 'clear' | 'unknown'
     rgb[pos++] = rgba[i]; rgb[pos++] = rgba[i+1]; rgb[pos++] = rgba[i+2];
   }
   return createHash('sha256').update(rgb).digest('hex') === 'b543a0569df47936de45bc1f8ea98e49ab06928779505b6830256ae415b490b3' ? 'setup' : 'unknown';
+}
+
+/**
+ * A profile header still drawn as the flat grey loading skeleton (observed on the Dual app after
+ * several account switches: RGB 102,102,102 across the whole header while the accessibility tree
+ * already lists the real profile). Different from the dimmed promo sheet: the band 10–26% of the
+ * screen is flat mid-grey across its full width. Never tapped — the app is cold-restarted instead.
+ */
+export function profileSkeleton({ width, height, rgba }: RawScreen): boolean {
+  if (width < 100 || height < 100 || rgba.length !== width * height * 4) return false;
+  let n = 0, flat = 0;
+  for (let y = Math.floor(height * 0.10); y < Math.floor(height * 0.26); y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const i = 4 * (y * width + x), r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+      n++;
+      if (Math.abs(r - g) <= 3 && Math.abs(g - b) <= 3 && r >= 96 && r <= 108) flat++;
+    }
+  }
+  return flat / n >= 0.6;
 }
 
 /** Labels of "not now" buttons on Instagram's own upsell sheets. */
@@ -1934,8 +1962,12 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       const createMenu = nodes.some(n => n.resourceId === `${INSTAGRAM_PACKAGE}:id/title_text_view` && /^(Buat|Create)$/.test(n.text))
         && this.find(nodes, { contentDesc: IG_TEXT.createNewPost }).length === 1;
       const profile = !createMenu && this.isProfileScreen(nodes) && !nodes.some(n => n.resourceId.endsWith('recycler_view_container_id'));
-      const visual = !promo && profile && this.transport.screenRaw ? profileOverlay(await this.transport.screenRaw()) : 'clear';
+      const raw = !promo && profile && this.transport.screenRaw ? await this.transport.screenRaw() : null;
+      const visual = raw ? profileOverlay(raw) : 'clear';
       if (!promo && visual === 'clear') return nodes;
+      // A profile header left as the flat grey loading skeleton (Dual app after several account
+      // switches): the accessibility tree is real, the pixels are not. Cold-restart, then read again.
+      if (!promo && raw && !attempt && visual === 'unknown' && profileSkeleton(raw) && await this.restartStuckSkeleton()) continue;
       if (attempt || createMenu || this.isEditorScreen(nodes) || this.isCaptionScreen(nodes) || this.isGalleryScreen(nodes) || (!decline && visual !== 'setup')
           || await this.transport.focusedPackage() !== INSTAGRAM_PACKAGE) break;
       if (decline) await this.tapNode(decline, 'decline optional account setup');
@@ -1947,6 +1979,26 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       await this.clock.sleep(1200);
     }
     throw new InstagramScreenExpectationError('Unconfirmed Instagram overlay; review the phone');
+  }
+
+  private skeletonRestarts = 0;
+
+  /**
+   * The profile header stayed a flat grey loading skeleton (seen on the Dual app after several
+   * account switches). A warm relaunch resumes the same screen; a cold restart cleared it (HP-1,
+   * 18 Dec). Never taps anything; at most twice per adapter instance (one per job).
+   */
+  private async restartStuckSkeleton(): Promise<boolean> {
+    const tr = this.transport;
+    if (!tr.restartInstagram || this.skeletonRestarts >= 2 || await tr.focusedPackage() !== INSTAGRAM_PACKAGE) return false;
+    this.skeletonRestarts++;
+    console.info('[RockBase] profile header is a stuck loading skeleton; cold-restarting Instagram');
+    await tr.restartInstagram();
+    for (let i = 0; i < 8; i++) {
+      if (await tr.focusedPackage() === INSTAGRAM_PACKAGE) { await this.clock.sleep(1500); return true; }
+      await this.clock.sleep(800);
+    }
+    return false;
   }
 
   /**

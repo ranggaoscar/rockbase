@@ -14,7 +14,7 @@ import { promises as fsp } from 'fs';
 import * as path from 'path';
 import {
   AdapterClock, AdbInstagramUiAdapter, findFirstTextBand, findPrimaryButton, inputTextCommand, InstagramUiTransport,
-  ownsInstagramDialog, parseLsMinutes, parseUiXml, RawScreen, textInputProblem, UiNode,
+  ownsInstagramDialog, parseLsMinutes, parseUiXml, profileSkeleton, RawScreen, textInputProblem, UiNode,
 } from '../services/instagram/AdbInstagramUiAdapter';
 import { parsePostCount, parseTileCreatedAt, tileSelected, toMinutes } from '../services/instagram/instagramLocale';
 import { InstagramPublishNotApprovedError, InstagramScreenExpectationError } from '../services/instagram/InstagramUiAdapter';
@@ -440,6 +440,23 @@ async function main() {
   ]));
   await assert.rejects(new AdbInstagramUiAdapter('423e3dda', blocked, 999, fakeClock()).detectSecurityState(), /overlay/i);
   assert.equal(blocked.taps.length, 0, 'never guess the label from a similar shape');
+
+  // Stuck profile-header skeleton (Dual app after several account switches): a flat RGB 102 band
+  // over the header while the accessibility tree is the real profile. Never tapped: cold-restart once.
+  {
+    const SKELETON = frame([{ x1: 0, y1: 240, x2: 1080, y2: 624, rgb: [102, 102, 102] }]);
+    assert.equal(profileSkeleton(SKELETON), true, 'flat 102 header band is a skeleton');
+    assert.equal(profileSkeleton(frame([{ x1: 0, y1: 0, x2: 1080, y2: 2400, rgb: [89, 89, 89] }])), false, 'the dimmed 89 promo sheet is not a skeleton');
+    assert.equal(profileSkeleton(frame([EDITOR_PILL, PREVIEW, PLACEHOLDER])), false, 'a clear profile is not a skeleton');
+    const t = new Fake458Transport(['own-profile-u999.xml']);
+    let raw = SKELETON, restarts = 0;
+    t.screenRaw = async () => raw;
+    Object.assign(t, { restartInstagram: async () => { restarts++; raw = frame([EDITOR_PILL, PREVIEW, PLACEHOLDER]); } });
+    const a = new AdbInstagramUiAdapter('423e3dda', t, 999, fakeClock());
+    assert.equal(await a.detectSecurityState(), 'OK', 'after one cold restart the screen reads normally');
+    assert.equal(restarts, 1, 'one cold restart for the stuck skeleton');
+    assert.equal(t.taps.length, 0, 'the skeleton is never tapped');
+  }
   const menu = new Fake458Transport(['create-03-sheet.xml'], frame([
     { x1: 0, y1: 0, x2: 1080, y2: 1035, rgb: [127, 127, 127] },
   ]));
