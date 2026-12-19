@@ -43,27 +43,42 @@ export function toMinutes(year: number, month: number, day: number, hour: number
   return Math.floor(Date.UTC(year, month - 1, day, hour, minute) / 60000);
 }
 
+const MONTHS = new Map<string, number>();
+MONTHS_EN.forEach((m, i) => MONTHS.set(m, i + 1));
+MONTHS_ID.forEach((m, i) => { if (!MONTHS.has(m)) MONTHS.set(m, i + 1); });
+const monthOf = (name: string) => MONTHS.get(name.toLowerCase()) ?? 0;
+
 /**
  * Parse the date Instagram prints on a gallery tile:
  *   en  "Unselected Photo thumbnail created on September 28, 2026 3:45 PM"
  *   id  "Dipilih Gambar mini foto dibuat pada 15 Desember 2026 9:13"   (24-hour clock)
+ *   en string over an id-ID clock (HP-1, 19 Dec): "Selected Video thumbnail created on 19 Desember 2026 8:05"
  * Returns minutes since epoch, or null when the description is not a dated tile.
  */
 export function parseTileCreatedAt(desc: string): number | null {
   const en = /created on\s+([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i.exec(desc);
   if (en) {
-    const month = MONTHS_EN.indexOf(en[1].toLowerCase()) + 1;
+    const month = monthOf(en[1]);
     if (!month) return null;
     let hour = Number(en[4]) % 12;
     if (en[6].toUpperCase() === 'PM') hour += 12;
     return toMinutes(Number(en[3]), month, Number(en[2]), hour, Number(en[5]));
   }
-  const id = /dibuat pada\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\s+(\d{1,2})[:.](\d{2})/i.exec(desc);
-  if (id) {
-    const month = MONTHS_ID.indexOf(id[2].toLowerCase()) + 1;
-    const hour = Number(id[4]);
+  const dayFirst = /(?:created on|dibuat pada)\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\s+(\d{1,2})[:.](\d{2})/i.exec(desc);
+  if (dayFirst) {
+    const month = monthOf(dayFirst[2]);
+    const hour = Number(dayFirst[4]);
     if (!month || hour > 23) return null;
-    return toMinutes(Number(id[3]), month, Number(id[1]), hour, Number(id[5]));
+    return toMinutes(Number(dayFirst[3]), month, Number(dayFirst[1]), hour, Number(dayFirst[5]));
+  }
+  const monthFirst = /(?:created on|dibuat pada)\s+([A-Za-z]+)\s+(\d{1,2}),?\s*(\d{4})\s+(\d{1,2})[:.](\d{2})(?:\s*(AM|PM))?/i.exec(desc);
+  if (monthFirst) {
+    const month = monthOf(monthFirst[1]);
+    if (!month) return null;
+    let hour = Number(monthFirst[4]);
+    if (monthFirst[6]) { hour %= 12; if (monthFirst[6].toUpperCase() === 'PM') hour += 12; }
+    if (hour > 23) return null;
+    return toMinutes(Number(monthFirst[3]), month, Number(monthFirst[2]), hour, Number(monthFirst[5]));
   }
   return null;
 }

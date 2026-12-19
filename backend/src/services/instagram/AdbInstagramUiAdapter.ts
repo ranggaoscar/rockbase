@@ -993,8 +993,11 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     const matches = async () => {
       const candidates = this.tiles(await this.dump()).filter(t => {
         const at = parseTileCreatedAt(t.contentDesc);
+        // One minute of slack for videos: staging at 08:02:59 showed "8:02" on the tile while the
+        // device clock already read 8:03 (19 Dec, HP-7D73). The single-candidate guard below still
+        // refuses any ambiguous pick, so two videos close together can never be confused.
         return (reel ? /\bvideo\b/i : /\b(photo|foto)\b/i).test(t.contentDesc)
-          && at !== null && Math.abs(at - fileMinutes) <= (reel ? 0 : 2);
+          && at !== null && Math.abs(at - fileMinutes) <= (reel ? 1 : 2);
       });
       if (reel && candidates.length > 1) throw new InstagramScreenExpectationError('Ambiguous video selection');
       return candidates;
@@ -1006,7 +1009,10 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
     }
     if (!target) {
       const seen = this.tiles(nodes).map((t) => t.contentDesc);
-      throw new InstagramScreenExpectationError(`the staged image did not appear in the picker (tiles: ${JSON.stringify(seen)})`);
+      // Diagnostics: the staged minute on the device and what each tile parses to (locale mixes
+      // were observed: English template with an id-ID clock, 24-hour clock without AM/PM).
+      console.info('[RockBase] staged minute', fileMinutes, 'tiles', JSON.stringify(this.tiles(nodes).map((t) => [parseTileCreatedAt(t.contentDesc), t.contentDesc.slice(0, 80)])));
+      throw new InstagramScreenExpectationError(`the staged image did not appear in the picker (staged ${fileMinutes}; tiles: ${JSON.stringify(seen)})`);
     }
     if (!tileSelected(target.contentDesc)) {
       await this.tapNode(target, 'select the staged image');
@@ -1020,7 +1026,7 @@ export class AdbInstagramUiAdapter implements InstagramUiAdapter {
       throw new InstagramScreenExpectationError(`expected exactly one selected image after selecting, saw ${selected.length}`);
     }
     const selectedAt = parseTileCreatedAt(selected[0].contentDesc);
-    if (selectedAt === null || Math.abs(selectedAt - fileMinutes) > (reel ? 0 : 2)
+    if (selectedAt === null || Math.abs(selectedAt - fileMinutes) > (reel ? 1 : 2)
         || !(reel ? /\bvideo\b/i : /\b(photo|foto)\b/i).test(selected[0].contentDesc)) {
       throw new InstagramScreenExpectationError(`the selected image is not the staged image (selected: ${selected[0].contentDesc})`);
     }

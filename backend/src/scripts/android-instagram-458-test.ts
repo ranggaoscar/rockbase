@@ -399,6 +399,11 @@ async function main() {
   assert.ok(Math.abs(tile! - parseLsMinutes(STAGED_LISTING)!) <= 2, 'picker time and device listing agree within the 2-minute window');
   assert.equal(parseTileCreatedAt('Batal dipilih Gambar Mini Video dibuat pada 13 Desember 2026 13:39'), toMinutes(2026, 12, 13, 13, 39));
   assert.equal(parseTileCreatedAt('Unselected Photo thumbnail created on September 28, 2026 3:45 PM'), toMinutes(2026, 9, 28, 15, 45), 'English still parses');
+  // HP-1 (19 Dec): English template over an id-ID clock, 24-hour, no AM/PM.
+  assert.equal(parseTileCreatedAt('Selected Video thumbnail created on 19 Desember 2026 8:05'), toMinutes(2026, 12, 19, 8, 5), 'mixed template parses');
+  assert.equal(parseTileCreatedAt('Unselected Video thumbnail created on 18 Desember 2026 11:26'), toMinutes(2026, 12, 18, 11, 26));
+  assert.equal(parseTileCreatedAt('created on 19 December 2026 8:05'), toMinutes(2026, 12, 19, 8, 5), 'day-first English month parses too');
+  assert.equal(parseTileCreatedAt('created on 19 Des 2026 8:05'), null, 'unknown months never guess');
   assert.equal(tileSelected('Batal dipilih Gambar mini foto dibuat pada 12 Desember 2026 12:03'), false, '"Batal dipilih" is NOT selected');
   assert.equal(tileSelected('Dipilih Gambar mini foto dibuat pada 15 Desember 2026 9:13'), true);
   assert.equal(parsePostCount('43'), 43);
