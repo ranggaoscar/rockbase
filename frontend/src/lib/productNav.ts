@@ -18,7 +18,7 @@ export type PlaceId = typeof PRIMARY_DESTINATIONS[number]['id'] | typeof TOOLS_D
 
 export const PLACE_MATCH: Record<PlaceId, readonly string[]> = {
   home: ['/'],
-  opportunities: ['/opportunities', '/trends', '/seo'],
+  opportunities: ['/opportunities', '/trends', '/seo', '/atlas'],
   create: ['/studio', '/ai-writer'],
   publish: ['/publish', '/compose', '/campaigns', '/queue', '/activity'],
   phones: ['/android-farm'],
@@ -32,10 +32,11 @@ export function placeId(pathname: string): PlaceId {
   return ORDER.find((id) => PLACE_MATCH[id].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))) ?? 'tools'
 }
 
-export type OpportunityLens = 'search' | 'topics' | 'competitors'
+export type OpportunityLens = 'atlas' | 'search' | 'topics' | 'competitors'
 
 /** Which evidence view is open. Overview (`/opportunities`) has no lens. */
 export function activeLens(pathname: string, search = ''): OpportunityLens | null {
+  if (pathname === '/atlas') return 'atlas'
   if (placeId(pathname) !== 'opportunities' || pathname === '/opportunities' || pathname.startsWith('/opportunities/')) return null
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
   if (pathname === '/trends' || pathname.startsWith('/trends/')) return params.has('competitor') ? 'competitors' : 'topics'
@@ -53,6 +54,7 @@ export function lensHref(lens: OpportunityLens | 'overview', currentSearch = '')
     const value = current.get(key)
     if (value) keep.set(key, value)
   }
+  if (lens === 'atlas') return '/atlas' + (keep.size ? '?' + keep.toString() : '')
   if (lens === 'overview') {
     const q = keep.toString()
     return q ? `/opportunities?${q}` : '/opportunities'

@@ -287,4 +287,15 @@ def create_app(repo=None, *, token=None, validate=validate_public, scan_runner=N
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765, log_level="info")
+    if os.environ.get("ROCKBASE_SEO_MANAGED") == "1":
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            try:
+                listener.bind(("127.0.0.1", 8765))
+            except OSError:
+                listener.bind(("127.0.0.1", 0))
+            print(f"PORT={listener.getsockname()[1]}", flush=True)
+            server = uvicorn.Server(uvicorn.Config(create_app(), log_level="info"))
+            server.run(sockets=[listener])
+    else:
+        uvicorn.run(create_app(), host="127.0.0.1", port=8765, log_level="info")

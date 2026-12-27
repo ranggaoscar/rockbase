@@ -145,6 +145,17 @@ export function createGscRouter(deps: RouteDependencies): Router {
     if (days !== undefined && days !== 7 && days !== 28) throw new GscError('GSC_PERIOD_INVALID', 'Choose 7 or 28 days.', 422);
     return enrich(deps.analytics().report(s.workspace, String(s.website.id), days as 7 | 28 | undefined), s.workspace, String(s.website.id));
   }));
+  router.post('/atlas', handle(async (req) => {
+    const { workspace, website } = await site(req);
+    if (![7, 28].includes(req.body.days)) throw new GscError('GSC_PERIOD_INVALID', 'Choose 7 or 28 days.', 422);
+    const analytics = deps.analytics();
+    const id = String(website.id);
+    const map = analytics.mapping(workspace, id);
+    if (!map || map.brandKey !== (website.brand_key || null) || !propertyCoversWebsite(map.property, website.base_url)) {
+      throw new GscError('GSC_MAPPING_INVALID', 'Map a Google property for this website first.', 409);
+    }
+    return analytics.syncAtlas(workspace, id, req.body.days);
+  }));
   router.post('/sync', handle(async (req) => {
     const s = await site(req);
     if (![7, 28].includes(req.body?.days) || (req.body.force !== undefined && typeof req.body.force !== 'boolean')) throw new GscError('GSC_PERIOD_INVALID', 'Choose 7 or 28 days.', 422);

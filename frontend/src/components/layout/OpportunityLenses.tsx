@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 
 const LENSES: Array<{ id: OpportunityLens | 'overview'; label: string }> = [
   { id: 'overview', label: 'Overview' },
+  { id: 'atlas', label: 'Search Atlas' },
   { id: 'search', label: 'Search' },
   { id: 'topics', label: 'Topics' },
   { id: 'competitors', label: 'Competitors' },

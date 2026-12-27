@@ -24,6 +24,7 @@ export const places: NavPlace[] = [
     match: [...PLACE_MATCH.opportunities], hint: primary.opportunities.job,
     keywords: 'seo gsc radar trends competitors crawl search console site',
     children: [
+      { label: 'Search Atlas', path: '/atlas', icon: Radar, hint: '3D keyword map and Google AI', keywords: 'atlas geo gsc non-brand seo keywords competitors campaign' },
       { label: 'Search', path: '/seo', icon: Globe2, hint: 'Site health and Google', keywords: 'seo crawl scan gsc search console fixes pages' },
       { label: 'Topics', path: '/trends', icon: Radar, availability: 'local', hint: 'On this computer', keywords: 'radar trends topics rss ideas' },
       { label: 'Competitors', path: '/seo?tab=competitors', icon: Compass, hint: 'Public websites', keywords: 'competitors snapshots' },
