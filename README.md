@@ -1,16 +1,49 @@
-# ROCK BASE
+# RockBase Portable
 
-> **Open-source, local-first Digital Growth OS.**
+Explore Google Search Console exports offline. Find queries with impressions but few clicks, compare periods on a 3D map, and export a keyword shortlist for your next campaign.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Local-first](https://img.shields.io/badge/Local--first-0B7285)
-![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
-![Self-hosted](https://img.shields.io/badge/Self--hosted-111827)
-![Windows Local Mode](https://img.shields.io/badge/Windows-Local%20Mode-0078D4?logo=windows&logoColor=white)
-![Docker Server Mode](https://img.shields.io/badge/Docker-Server%20Mode-2496ED?logo=docker&logoColor=white)
-![Status: Alpha](https://img.shields.io/badge/Status-Alpha-F59E0B)
+**[Download RockBase Portable v1.0.0 · HTML](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/RockBase-Portable.html)** &nbsp; · &nbsp; [ZIP with guide and sample CSV](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/RockBase-Portable-1.0.0.zip) &nbsp; · &nbsp; [Release notes](https://github.com/ranggaoscar/rockbase/releases/tag/portable-v1.0.0)
 
-RockBase is an open-source, local-first **Digital Growth OS**. It runs on your own computer — or on your own server — and keeps five connected growth surfaces inside one workspace:
+One file runs in Chrome or Edge. No installation, account, API key, or server required. Reports stay in your browser. The interface is in Indonesian and accepts Indonesian and English Search Console headers.
+
+## Cara pakai
+
+1. **[Unduh file HTML](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/RockBase-Portable.html)** dan buka dari folder unduhan dengan Chrome atau Edge. Kalau memilih paket ZIP aplikasi, ekstrak dulu lalu buka `RockBase-Portable.html`.
+2. **Coba tanpa data** dengan memilih **Jelajahi data contoh**. Peta menampilkan simulasi toko kopi.
+3. **Gunakan laporan sendiri** dari [Google Search Console](https://search.google.com/search-console). Buka **Performa → Hasil penelusuran**, pilih tanggal, aktifkan klik, tayangan, CTR dan posisi, lalu klik **Ekspor → CSV** atau **Microsoft Excel**.
+4. **Seret ZIP dari Google langsung ke Atlas** tanpa mengekstraknya. Bisa juga pilih `Queries.csv`, `Kueri.csv`, atau workbook `.xlsx` lewat **Pilih file**.
+5. Buka **Atur merek** untuk menyaring **Non-brand**. Klik **+** di baris keyword, buka **Pilihan**, lalu **Ekspor CSV**. Klik **Simpan snapshot** sebelum menutup halaman untuk melanjutkan sesi nanti.
+
+Snapshot JSON dapat memuat data klien. Simpan secara privat. Untuk mengunduh aplikasi dari halaman Releases, pilih `RockBase-Portable.html` atau `RockBase-Portable-1.0.0.zip` di **Assets**. Arsip *Source code* ditujukan untuk pengembang.
+
+![RockBase Portable showing an interactive 3D keyword map with synthetic coffee shop data](docs/images/rockbase-portable.png)
+
+## Quick start in English
+
+[Download the HTML file](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/RockBase-Portable.html) and open it in your browser. Select **Jelajahi data contoh** for a demo. For your own data, open **Performance → Search results** in Search Console, select a date range and export CSV or Excel. Drop Google's data ZIP, a CSV, or an `.xlsx` workbook on the page. Select keywords with **+** and open **Pilihan** to export them. Use **Simpan snapshot** to save your session locally.
+
+[English guide and import limits](docs/PORTABLE.md) · [Sample CSV](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/contoh-gsc.csv) · [Checksums](https://github.com/ranggaoscar/rockbase/releases/download/portable-v1.0.0/SHA256SUMS.txt) · [MIT license](LICENSE)
+
+<details>
+<summary>Build Portable from source</summary>
+
+From the repository root with Node.js 22 or 24 and npm installed, run these commands.
+
+```sh
+cd frontend
+npm ci
+npm run build:portable
+```
+
+The HTML and ZIP are written to `frontend/build/portable/`. See [build and test instructions](docs/PORTABLE.md#building-and-testing).
+
+</details>
+
+---
+
+## Full workspace
+
+RockBase is an open-source, local-first **Digital Growth OS**. It runs on your own computer or on your own server and keeps five connected growth surfaces inside one workspace.
 
 | Surface | Where | What it answers |
 |---|---|---|
@@ -39,6 +72,12 @@ Evidence flows forward, never backwards. Trend Radar produces classified candida
 
 ## Available today
 
+### Search Atlas
+
+Open **Opportunities → Search Atlas** (`/atlas`) in Local Mode. Explore non-brand queries in 3D or 2D, compare two periods, inspect query-to-page evidence, review competitor snapshots and export a campaign shortlist. Google generative AI metrics are shown by URL. You can also open a private Atlas JSON file without a connected Google account.
+
+See [Search Atlas setup and data limits](docs/SEARCH_ATLAS.md). Keep exports outside the repository.
+
 ### 1. SEO Intelligence
 
 A native `/seo` route inside the existing RockBase shell — not a second dashboard.
@@ -50,7 +89,7 @@ A native `/seo` route inside the existing RockBase shell — not a second dashbo
 - **Link graph and integrity:** observed link graph, integrity diagnostics, and an action queue for repairs.
 - **Operator workflow:** search / priority / status filters, comparison against the previous completed scan, immutable completed scan snapshots, and authenticated CSV + JSON export that matches the filters currently on screen. CSV cells are neutralized against spreadsheet formula injection.
 - **Crawl policy:** same-origin public HTTP(S) on ports 80/443 only, refuses non-public IP addresses, validates every redirect manually, honors `robots.txt` (including longer crawl-delay), minimum ~1.1 s between requests with concurrency capped at 2, a 2 MB decoded response ceiling, and halts fetching on HTTP 429. No login, consent, or protection-bypass behavior, and no evasion retries.
-- **Storage:** results live in `rockbase-data/seo/seo.sqlite`, separate from the social database. The crawler runs in its own local Python coordinator bound to `127.0.0.1:8765`, started on demand, with no dashboard and none of your social secrets in its environment.
+- The crawler stores results in `rockbase-data/seo/seo.sqlite`, separate from the social database. It starts a local Python coordinator on demand, using `127.0.0.1:8765` or another free loopback port if needed.
 - **Honesty rules the product actually enforces:** a blocked crawl is recorded as `FAILED` with a crawl-access issue rather than inventing metadata findings, "indexable potential" is not presented as proof of Google indexing, and a scan with missing coverage is never described as a deletion.
 
 ### 2. Google Search Console Intelligence
@@ -126,13 +165,13 @@ Use Accounts, Sessions, Campaigns, Queue and Activity for normal campaign operat
 
 Planned or exploratory work that is **not implemented** in this build. Nothing here is a release commitment, and none of it is available in the product today.
 
-- **Competitor Intelligence** — extend SEO Intelligence and Search Console evidence with competitor-site comparison, so findings can be read against a market context instead of only against your own properties.
+- **Competitor rankings** — add an independent source of search positions to complement existing public-page snapshots.
 - Activating/completing the advanced panels listed above once they have verified workflows.
 - Richer scheduler recurrence beyond current delayed-queue timing.
 
-## Quick start
+## Full workspace setup
 
-### Windows Local Mode — easiest
+### Windows Local Mode
 
 Best for one Windows operator on one workstation.
 
@@ -257,6 +296,7 @@ When a session needs attention, open it again in **Farm View / Sessions**, recon
 | Runtime | Native Node + Redis + Playwright prepared by launcher | Docker services |
 | Social Media Operations | Yes | Yes |
 | SEO Intelligence | Yes | Yes (workspace access by membership; writing requires Admin/Operator) |
+| Search Atlas | Yes | Disabled. Use the standalone HTML for imports. |
 | Trend Radar | Yes | No — disabled by design |
 | Google Search Console Intelligence | Yes | No — disabled by design, including for Admin |
 | Data | Local repository/runtime paths | Persistent Docker volumes |
@@ -336,7 +376,7 @@ RockBase is designed to be driven by humans **and** by local AI agents.
 
 ## Project status
 
-**Current stage: `v0.1.0-alpha`**
+[RockBase Portable v1.0.0](https://github.com/ranggaoscar/rockbase/releases/tag/portable-v1.0.0) is the standalone export viewer. The full workspace remains at `v0.1.0-alpha`.
 
 The integrated loop — audit, measure, discover, draft, publish, monitor — works end to end locally, but RockBase is not marketed as production-grade enterprise software. Browser-driven social connectors can require maintenance as platform UIs change, and the advanced panels listed above are deliberately disabled.
 
@@ -357,6 +397,8 @@ The integrated loop — audit, measure, discover, draft, publish, monitor — wo
 
 ## Documentation
 
+- [Portable](docs/PORTABLE.md) — offline use, supported exports and troubleshooting
+- [Search Atlas](docs/SEARCH_ATLAS.md) — connected mode, evidence and limits
 - [SEO Intelligence](docs/SEO_INTELLIGENCE.md) — crawler architecture, policy boundaries, and local storage
 - [Google Search Console Intelligence](docs/GSC_INTELLIGENCE.md) — connection setup, metric contract, and trust boundaries
 - [Trend Radar](docs/TREND_INTELLIGENCE.md) — source contract, evidence classification, and draft handoff

@@ -24,6 +24,7 @@ check(nav.TOOLS_DESTINATION.label === 'Tools' && nav.TOOLS_DESTINATION.path === 
 check(nav.PHONES_DESTINATION.path === '/android-farm' && !labels.includes(nav.PHONES_DESTINATION.label), 'phones are a device place, not a fifth job')
 
 const cases = [
+  ['/atlas', 'opportunities'],
   ['/', 'home'],
   ['/opportunities', 'opportunities'],
   ['/seo', 'opportunities'],
@@ -59,6 +60,7 @@ check(nav.lensHref('search', '?workspace_id=ws&brand_key=a&tab=competitors&focus
 check(nav.lensHref('competitors', '?workspace_id=ws&tab=search') === '/seo?workspace_id=ws&tab=competitors', 'competitor switch')
 check(nav.lensHref('topics', '?workspace_id=ws&tab=fixes&focus=9') === '/trends?workspace_id=ws', 'topics switch drops seo params')
 check(nav.lensHref('overview', '?from=today&workspace_id=ws') === '/opportunities?workspace_id=ws&from=today', 'overview keeps identity')
+check(nav.activeLens('/atlas') === 'atlas' && nav.lensHref('atlas', '?from=today&workspace_id=ws&site=2&q=private') === '/atlas?workspace_id=ws&from=today&site=2', 'Atlas keeps scoped identifiers only')
 
 const worker = errors.explainFailure('SEO worker unavailable. Check the backend and run modules/seo/SETUP_SEO.bat')
 check(worker.title === 'Site scanning isn’t running' && worker.action.to === '/studio?new=1' && !/SETUP_SEO/.test(worker.detail), 'seo worker becomes a recovery, not a bat path')

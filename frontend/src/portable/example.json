@@ -1,0 +1,33 @@
+[
+  [
+    "Kueri teratas",
+    "28 hari terakhir Klik",
+    "28 hari sebelumnya Klik",
+    "28 hari terakhir Tayangan",
+    "28 hari sebelumnya Tayangan",
+    "28 hari terakhir CTR",
+    "28 hari sebelumnya CTR",
+    "28 hari terakhir Posisi",
+    "28 hari sebelumnya Posisi"
+  ],
+  ["kopi arabika", 24, 18, 1460, 1190, "1.64%", "1.51%", 6.4, 8.1],
+  ["jual kopi lokal", 12, 7, 955, 610, "1.26%", "1.15%", 4.3, 6.9],
+  ["cara seduh kopi", 6, 8, 1210, 1370, "0.50%", "0.58%", 11.5, 10.4],
+  ["harga biji kopi", 8, 4, 540, 450, "1.48%", "0.89%", 7.4, 8.3],
+  ["kopi susu", 21, 29, 835, 902, "2.51%", "3.22%", 6.3, 5.9],
+  ["apa itu robusta", 4, 6, 780, 835, "0.51%", "0.72%", 8.8, 9.2],
+  ["toko kopi terdekat", 1, 0, 393, 140, "0.25%", "0.00%", 6.1, 13],
+  ["kopi gayo", 0, 2, 488, 394, "0.00%", "0.51%", 5.9, 8.8],
+  ["beda arabika dan robusta", 12, 7, 483, 490, "2.48%", "1.43%", 4.2, 4.5],
+  ["supplier kopi", 3, 1, 254, 201, "1.18%", "0.50%", 11.1, 14.2],
+  ["kopi bubuk", 9, 4, 372, 315, "2.42%", "1.27%", 8.6, 9.1],
+  ["cara membuat latte", 2, 2, 260, 314, "0.77%", "0.64%", 17.4, 14.8],
+  ["katalog biji kopi", 1, 0, 169, 98, "0.59%", "0.00%", 9.7, 12.4],
+  ["kopi toraja", 2, 5, 144, 215, "1.39%", "2.33%", 10.1, 9.6],
+  ["tips memilih kopi", 0, 0, 110, 65, "0.00%", "0.00%", 6.3, 7.8],
+  ["kopi untuk kafe", 1, 0, 89, 77, "1.12%", "0.00%", 6.6, 9.6],
+  ["beli kopi arabika", 2, 1, 80, 32, "2.50%", "3.13%", 12.6, 18.4],
+  ["kopi bali", 0, 0, 42, 36, "0.00%", "0.00%", 8.3, 9.4],
+  ["sangrai contoh", 43, 42, 182, 174, "23.63%", "24.14%", 1.1, 1.2],
+  ["sangrai contoh katalog", 8, 3, 65, 39, "12.31%", "7.69%", 2.2, 4.5]
+]

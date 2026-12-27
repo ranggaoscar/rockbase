@@ -21,6 +21,7 @@ async function main() {
     saveMapping: (workspace: string, website: string, property: string, brand: string) => { saves++; return mapping = { workspace, website, property, brand }; },
     report: () => ({ pagePerformance: [{ page: 'https://example.com/a' }, { page: 'https://example.com/not-crawled' }] }),
     sync: async () => { syncs++; return null; },
+    syncAtlas: async () => ({ atlas: { ai: null } }),
   };
   const seo: any = async (resource: string, workspace: string) => {
     if (resource === '/websites/1/scans') return Response.json([{ id: 12, status: 'completed' }]);
@@ -56,17 +57,24 @@ async function main() {
     assert.equal(mapped.status, 200); assert.equal((await mapped.json() as any).brand, 'actual-brand');
     assert.equal((await post('/sync', { workspace_id: 'w1', website_id: '1', days: 90 })).status, 422); assert.equal(syncs, 0);
     assert.equal((await post('/sync', { workspace_id: 'w1', website_id: '1', days: 7 })).status, 200); assert.equal(syncs, 1);
+    const atlas = { workspace_id: 'w1', website_id: '1', days: 28 };
+    assert.equal((await post('/atlas', atlas)).status, 409, 'Reject an obsolete brand mapping');
+    mapping.brandKey = mapping.brand;
+    assert.equal((await post('/atlas', { ...atlas, days: 90 })).status, 422);
+    assert.equal((await post('/atlas', { ...atlas, workspace_id: 'w2' })).status, 404);
+    assert.equal((await post('/atlas', atlas)).status, 200);
     const report = await (await fetch(root + '/report?workspace_id=w1&website_id=1')).json() as any;
     assert.equal(report.pagePerformance[0].crawl.status_code, 200);
     assert.equal(report.pagePerformance[0].crawl.issues, 1);
     assert.match(report.pagePerformance[1].crawl.note, /Not observed/);
     connected = false;
+    assert.equal((await post('/atlas', atlas)).status, 409);
     assert.equal((await fetch(root + '/report?workspace_id=w1&website_id=1')).status, 409, 'Cached analytics must be gated after disconnect');
     connected = true;
     process.env.ROCKBASE_MODE = 'server';
     assert.equal((await fetch(root + '/status')).status, 200);
     const reads = secrets;
-    for (const path of ['/connect', '/config', '/service-account', '/disconnect', '/sync', '/mapping']) {
+    for (const path of ['/connect', '/config', '/service-account', '/disconnect', '/sync', '/atlas', '/mapping']) {
       const r = await post(path, {}); assert.equal(r.status, 409); assert.match(r.headers.get('cache-control')!, /no-store/);
     }
     assert.equal((await fetch(root + '/report?workspace_id=w1&website_id=1')).status, 409);

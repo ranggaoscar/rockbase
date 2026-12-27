@@ -23,6 +23,7 @@ export interface GscCoverage {
 }
 
 export interface GscReport {
+  atlas?: import('./SearchAtlas').AtlasDetail;
   mapping: any;
   periods: { current: GscPeriod; previous: GscPeriod };
   totals: { current: MetricRow | null; previous: MetricRow | null };

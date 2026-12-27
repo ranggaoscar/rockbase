@@ -3,6 +3,7 @@ import path from 'path';
 import Database from 'better-sqlite3';
 import { GoogleRequest, GscPeriod, GscProperty, GscReport, MetricRow } from './types';
 import { GscError } from './GoogleDesktopOAuth';
+import { fetchAtlas } from './SearchAtlas';
 
 const ROW_LIMIT = 25000;
 const MAX_PAGES = 2;
@@ -121,6 +122,32 @@ export class GscAnalytics {
     const revision = this.revision;
     const task = this.fetchReport(workspaceId, websiteId, map, days, revision).finally(() => this.inflight.delete(cacheKey));
     this.inflight.set(cacheKey, task);
+    return task;
+  }
+
+  async syncAtlas(workspaceId: string, websiteId: string, days: 7 | 28): Promise<GscReport> {
+    const revision = this.revision;
+    const valid = () => {
+      if (this.closed || revision !== this.revision) throw new GscError('GSC_SYNC_CANCELLED', 'Connection or mapping changed. Atlas discarded.', 409);
+    };
+    const base = await this.sync(workspaceId, websiteId, days);
+    valid();
+    if (base.atlas) return base;
+    const key = JSON.stringify(['atlas', workspaceId, websiteId, days]);
+    const active = this.inflight.get(key);
+    if (active) return active;
+    if (this.inflight.size) throw new GscError('GSC_SYNC_BUSY', 'A Search Console sync is already running.', 409);
+    const count = { value: 0, valid };
+    const task = fetchAtlas(body => this.query(base.mapping.property, body, count),
+      base.periods.current, base.periods.previous).then(atlas => {
+      valid();
+      const result = { ...base, atlas };
+      // Keep the original Web cache timestamp and disconnect/remap lifecycle.
+      this.db.prepare('UPDATE gsc_reports SET report_json=? WHERE workspace_id=? AND website_id=? AND days=?')
+        .run(JSON.stringify(result), workspaceId, websiteId, days);
+      return result;
+    }).finally(() => this.inflight.delete(key));
+    this.inflight.set(key, task);
     return task;
   }
 

@@ -19,7 +19,17 @@ export interface GscPageRow extends MetricRow {
 }
 export interface GscOpportunity extends MetricRow { query: string; reason: string; confidence?: 'established' | 'low_volume' }
 export interface GscCtrOpportunity extends MetricRow { page: string; reason: string }
+export interface AtlasMetric { keys: string[]; impressions: number; clicks: number }
+export interface AtlasDetail {
+  pages: AtlasMetric[]
+  devices: AtlasMetric[]
+  countries: AtlasMetric[]
+  ai: { pages: AtlasMetric[]; previous: AtlasMetric[]; total: AtlasMetric | null } | null
+  limited: string[]
+  syncedAt: string
+}
 export interface GscReport {
+  atlas?: AtlasDetail
   mapping: GscMapping
   periods: { current: { startDate: string; endDate: string }; previous: { startDate: string; endDate: string } }
   totals: { current: MetricRow | null; previous: MetricRow | null }
@@ -37,6 +47,7 @@ export interface GscReport {
 
 const root = '/gsc'
 export const gscApi = {
+  atlas: (workspace_id: string, website_id: string, days: 7 | 28) => api.post<GscReport>(`${root}/atlas`, { workspace_id, website_id, days }),
   status: () => api.get<GscStatus>(`${root}/status`),
   configure: (body: { client_id: string; client_secret?: string }) => api.post(`${root}/config`, body),
   importServiceAccount: (credentialPath: string) => api.post<{ provider: string; connected: boolean; propertyCount: number }>(`${root}/service-account`, { credential_path: credentialPath }),

@@ -63,6 +63,10 @@ const router = createBrowserRouter(createRoutesFromElements(
         <Route index element={guard(<Today />)} />
         {/* Discover — one place; /seo and /trends remain the engines */}
         <Route path="opportunities" element={guard(<Opportunities />)} />
+        <Route path="atlas" lazy={async () => {
+          const { default: Atlas } = await import('@/pages/SearchAtlas')
+          return { element: guard(<Atlas />) }
+        }} />
         <Route path="trends" element={guard(<TrendRadar />)} />
         <Route path="seo" element={guard(<SeoIntelligence />)} />
         {/* Create */}

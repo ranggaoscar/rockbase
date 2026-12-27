@@ -29,7 +29,14 @@ export default function Opportunities() {
       {!ctx.brandKey && ctx.registry.status === 'ready' && (
         <p className="text-sm text-muted-foreground">No single brand is selected. Pick one above if you want signals kept apart. Whole-workspace view does not mix one brand’s findings into another’s name.</p>
       )}
-      <div className="grid gap-3 lg:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Lens
+          icon={Radar}
+          title="Search Atlas"
+          body="Map non-brand keywords in 3D, compare two periods, inspect Google AI pages and shortlist opportunities for a campaign."
+          to={lensHref('atlas')}
+          cta="Open Search Atlas"
+        />
         <Lens
           icon={Globe2}
           title="Search"
